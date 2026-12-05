@@ -1,14 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import { createEmptyProject } from '../../types/plan';
 import {
+  buildPolygonFromAzimuths,
   computeBuildingAudit,
   computeItemClearances,
+  createPolygonLotStructure,
   createRectStructure,
+  dist2D,
+  extractClosedWallLoop,
   getItemPolygon,
   getOpeningMetrics,
+  moveConnectedVertex,
+  moveWallWithConnections,
+  parseAzimuthDeg,
   polygonArea,
   polygonPerimeter,
   uid,
+  weldNearbyWallCorners,
 } from '../geometry';
 import { applyHomography, computeHomography } from '../homography';
 import { computeMaterialsReport } from '../materials';
@@ -274,5 +282,139 @@ describe('Calculadora de Materiais (Interno vs Externo)', () => {
 
     // Muro externo: apenas 1 face pintável -> 10 * 2 = 20 m²
     expect(report.totals.perimeterPaintM2).toBeCloseTo(20.0, 2);
+  });
+});
+
+describe('Topografia (Azimutes) e Topologia Conectada de Quinas', () => {
+  it('converte azimutes reais e gera lote topográfico de ~507,82 m² com auditoria precisa mesmo inclinado', () => {
+    expect(parseAzimuthDeg(`116°19'31"`)).toBeCloseTo(116.32527, 4);
+
+    const pts = buildPolygonFromAzimuths([
+      { label: 'M1-M2', distanceM: 12.2, azimuth: `116°19'31"` },
+      { label: 'M2-M3', distanceM: 42.5, azimuth: `201°28'13"` },
+      { label: 'M3-M4', distanceM: 13.46, azimuth: `310°45'35"` },
+      { label: 'M4-M1', distanceM: 39.09, azimuth: `22°16'26"` },
+    ]);
+
+    const lot = createPolygonLotStructure({
+      name: 'Lote Real',
+      externalPoints: pts,
+      wallThickness: 0.15,
+      wallHeight: 2.2,
+      alignLongestEdgeVertical: false,
+    });
+
+    expect(lot.externalAreaM2).toBeCloseTo(507.82, 0);
+    expect(lot.internalAreaM2).toBeLessThan(lot.externalAreaM2);
+
+    const project = createEmptyProject();
+    project.walls = lot.walls;
+    project.zones = [lot.zone];
+
+    const audit = computeBuildingAudit(project);
+    // Mesmo inclinado a ~22°, a auditoria via Shoelace deve cravar ~507,82 m² (e não o bounding box!)
+    expect(audit.lotExternalAreaM2).toBeCloseTo(507.82, 0);
+    expect(audit.lotInternalAreaM2).toBeCloseTo(lot.internalAreaM2, 1);
+  });
+
+  it('move vértice conectado e parede inteira mantendo todas as quinas unidas', () => {
+    const lot = createRectStructure({
+      name: 'Terreno',
+      width: 10,
+      depth: 20,
+      measuredMode: 'external',
+      wallThickness: 0.15,
+      wallHeight: 2.2,
+      wallKind: 'perimeter',
+      originX: 0,
+      originY: 0,
+      environment: 'external',
+      category: 'yard',
+      floorColor: '#86EFAC',
+      hasCeiling: false,
+      ceilingHeight: 2.8,
+      baseboardExcluded: true,
+    });
+
+    const project = createEmptyProject();
+    project.walls = lot.walls;
+    project.zones = [lot.zone];
+
+    // Move quina Norte-Leste (walls[0].end e walls[1].start)
+    const oldCorner = { ...project.walls[0].end };
+    const newCorner = { x: oldCorner.x + 1.5, y: oldCorner.y - 0.5 };
+    const patch1 = moveConnectedVertex(project, oldCorner, newCorner, true, project.walls[0].id, 'end');
+    expect(dist2D(patch1.walls[0].end, patch1.walls[1].start)).toBeLessThan(1e-6);
+
+    // Move parede Sul inteira para baixo (+2m em Y)
+    const patch2 = moveWallWithConnections(
+      { walls: patch1.walls, zones: patch1.zones },
+      patch1.walls[2].id,
+      { x: 0, y: 2 },
+      true
+    );
+    expect(dist2D(patch2.walls[1].end, patch2.walls[2].start)).toBeLessThan(1e-6);
+    expect(dist2D(patch2.walls[2].end, patch2.walls[3].start)).toBeLessThan(1e-6);
+  });
+
+  it('solda quinas próximas com pequenas frestas e extrai polígono fechado de muros', () => {
+    const project = createEmptyProject();
+    project.walls = [
+      {
+        id: 'w1',
+        name: 'M1',
+        kind: 'perimeter',
+        start: { x: 0, y: 0 },
+        end: { x: 10, y: 0 },
+        thickness: 0.15,
+        height: 2.2,
+        sideA: { color: '#fff', paintable: true },
+        sideB: { color: '#ccc', paintable: true },
+        openings: [],
+      },
+      {
+        id: 'w2',
+        name: 'M2',
+        kind: 'perimeter',
+        start: { x: 10.12, y: 0.08 },
+        end: { x: 10, y: 15 },
+        thickness: 0.15,
+        height: 2.2,
+        sideA: { color: '#fff', paintable: true },
+        sideB: { color: '#ccc', paintable: true },
+        openings: [],
+      },
+      {
+        id: 'w3',
+        name: 'M3',
+        kind: 'perimeter',
+        start: { x: 9.9, y: 15.05 },
+        end: { x: 0, y: 15 },
+        thickness: 0.15,
+        height: 2.2,
+        sideA: { color: '#fff', paintable: true },
+        sideB: { color: '#ccc', paintable: true },
+        openings: [],
+      },
+      {
+        id: 'w4',
+        name: 'M4',
+        kind: 'perimeter',
+        start: { x: 0.05, y: 14.9 },
+        end: { x: -0.05, y: 0.05 },
+        thickness: 0.15,
+        height: 2.2,
+        sideA: { color: '#fff', paintable: true },
+        sideB: { color: '#ccc', paintable: true },
+        openings: [],
+      },
+    ];
+
+    const welded = weldNearbyWallCorners(project, 0.35);
+    expect(welded.weldedCount).toBeGreaterThanOrEqual(4);
+    const loop = extractClosedWallLoop(welded.walls, 0.05);
+    expect(loop).not.toBeNull();
+    expect(loop).toHaveLength(4);
+    expect(welded.zones).toHaveLength(1);
   });
 });

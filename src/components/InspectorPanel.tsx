@@ -1,13 +1,21 @@
 import React, { useMemo } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   Camera,
   CheckCircle2,
+  Compass,
   DoorOpen,
   Image as ImageIcon,
+  Link2,
+  Lock,
   Plus,
   RotateCw,
   Trash2,
+  Unlock,
   Upload,
 } from 'lucide-react';
 import type {
@@ -15,6 +23,7 @@ import type {
   LCorner,
   Opening,
   OpeningType,
+  Point2D,
   ProjectData,
   SatelliteUnderlay,
   SceneItem,
@@ -27,6 +36,8 @@ import {
   computeItemClearances,
   getOpeningMetrics,
   getWallVector,
+  moveConnectedVertex,
+  moveWallWithConnections,
   polygonArea,
   polygonPerimeter,
   roundM,
@@ -38,7 +49,10 @@ interface InspectorPanelProps {
   project: ProjectData;
   selection: SelectionTarget;
   mediaMap: Record<string, string>;
+  keepConnected: boolean;
   onUpdateWall: (wallId: string, updater: (w: Wall) => Wall) => void;
+  onApplyTopology: (walls: Wall[], zones: Zone[], recordUndo: boolean) => void;
+  onWeldCorners: () => void;
   onDeleteWall: (wallId: string) => void;
   onUpdateZone: (zoneId: string, updater: (z: Zone) => Zone) => void;
   onDeleteZone: (zoneId: string) => void;
@@ -47,6 +61,7 @@ interface InspectorPanelProps {
   onDeletePin: (pinId: string) => void;
   onUpdateSatellite: (patch: Partial<SatelliteUnderlay>, newMediaDataUrl?: string) => void;
   onStartCalibrateSatellite: () => void;
+  onStartAlignSatellite: () => void;
   onOpenPhotoRectifier: (wallId: string, side: 'A' | 'B') => void;
   onClearSelection: () => void;
 }
@@ -55,7 +70,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   project,
   selection,
   mediaMap,
+  keepConnected,
   onUpdateWall,
+  onApplyTopology,
+  onWeldCorners,
   onDeleteWall,
   onUpdateZone,
   onDeleteZone,
@@ -64,6 +82,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onDeletePin,
   onUpdateSatellite,
   onStartCalibrateSatellite,
+  onStartAlignSatellite,
   onOpenPhotoRectifier,
   onClearSelection,
 }) => {
@@ -117,13 +136,64 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
         {sat.mediaId && (
           <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
-            <button
-              type="button"
-              onClick={onStartCalibrateSatellite}
-              className="w-full rounded-lg bg-sky-700 px-3 py-2 font-semibold text-white hover:bg-sky-800"
-            >
-              Calibrar Escala (Clicar 2 Pontos)
-            </button>
+            <div className="grid grid-cols-1 gap-1.5">
+              <button
+                type="button"
+                onClick={onStartCalibrateSatellite}
+                className="w-full rounded-lg bg-sky-700 px-3 py-2 font-semibold text-white hover:bg-sky-800"
+              >
+                Calibrar Escala (Clicar 2 Pontos)
+              </button>
+              <button
+                type="button"
+                onClick={onStartAlignSatellite}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 font-semibold text-white hover:bg-emerald-800"
+              >
+                <Compass className="h-3.5 w-3.5" />
+                Endireitar pelo Muro (2 Pontos)
+              </button>
+            </div>
+
+            {/* Rotação da imagem de satélite */}
+            <div className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-slate-700">Rotação (°)</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="-180"
+                  max="180"
+                  value={roundM(sat.rotationDeg, 1)}
+                  onChange={(e) => onUpdateSatellite({ rotationDeg: Number(e.target.value) || 0 })}
+                  className="w-20 rounded border border-slate-300 px-2 py-0.5 text-right tabular-nums"
+                />
+              </div>
+              <input
+                type="range"
+                min="-180"
+                max="180"
+                step="0.1"
+                value={sat.rotationDeg}
+                onChange={(e) => onUpdateSatellite({ rotationDeg: Number(e.target.value) })}
+                className="w-full"
+              />
+              <div className="grid grid-cols-7 gap-1 text-[10px] font-semibold">
+                {[-90, -1, -0.1, 0, 0.1, 1, 90].map((val) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() =>
+                      onUpdateSatellite({
+                        rotationDeg: val === 0 ? 0 : roundM(sat.rotationDeg + val, 2),
+                      })
+                    }
+                    className="rounded border border-slate-200 bg-slate-50 py-1 hover:bg-sky-50 hover:text-sky-800 tabular-nums"
+                  >
+                    {val === 0 ? '0°' : val > 0 ? `+${val}°` : `${val}°`}
+                  </button>
+                ))}
+              </div>
+            </div>
 
             <div className="grid grid-cols-2 gap-2">
               <label className="block">
@@ -150,7 +220,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <span className="text-slate-500">Deslocar X (m)</span>
                 <input
                   type="number"
-                  step="0.2"
+                  step="0.1"
                   value={sat.offsetX}
                   onChange={(e) => onUpdateSatellite({ offsetX: Number(e.target.value) || 0 })}
                   className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 tabular-nums"
@@ -160,7 +230,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <span className="text-slate-500">Deslocar Y (m)</span>
                 <input
                   type="number"
-                  step="0.2"
+                  step="0.1"
                   value={sat.offsetY}
                   onChange={(e) => onUpdateSatellite({ offsetY: Number(e.target.value) || 0 })}
                   className="mt-1 w-full rounded border border-slate-300 bg-white px-2 py-1 tabular-nums"
@@ -180,6 +250,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 className="mt-1 w-full"
               />
             </label>
+
+            <button
+              type="button"
+              onClick={() => onUpdateSatellite({ locked: !sat.locked })}
+              className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium ${
+                sat.locked
+                  ? 'border-amber-300 bg-amber-50 text-amber-900'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              {sat.locked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
+              {sat.locked ? 'Satélite Travado (clique p/ destravar)' : 'Travar Satélite no Fundo'}
+            </button>
 
             <label className="flex items-center gap-2">
               <input
@@ -205,15 +288,59 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
   if (selectedWall) {
     const { length, ux, uy } = getWallVector(selectedWall);
+    const angleDeg = roundM((Math.atan2(uy, ux) * 180) / Math.PI, 2);
+
     const resizeWallLength = (newLength: number) => {
       const clamped = Math.max(0.2, newLength);
-      onUpdateWall(selectedWall.id, (w) => ({
-        ...w,
-        end: {
-          x: roundM(w.start.x + ux * clamped, 4),
-          y: roundM(w.start.y + uy * clamped, 4),
-        },
-      }));
+      const newEnd: Point2D = {
+        x: roundM(selectedWall.start.x + ux * clamped, 4),
+        y: roundM(selectedWall.start.y + uy * clamped, 4),
+      };
+      const patch = moveConnectedVertex(
+        project,
+        selectedWall.end,
+        newEnd,
+        keepConnected,
+        selectedWall.id,
+        'end'
+      );
+      onApplyTopology(patch.walls, patch.zones, true);
+    };
+
+    const rotateWallAngle = (targetAngleDeg: number) => {
+      const rad = (targetAngleDeg * Math.PI) / 180;
+      const newEnd: Point2D = {
+        x: roundM(selectedWall.start.x + Math.cos(rad) * length, 4),
+        y: roundM(selectedWall.start.y + Math.sin(rad) * length, 4),
+      };
+      const patch = moveConnectedVertex(
+        project,
+        selectedWall.end,
+        newEnd,
+        keepConnected,
+        selectedWall.id,
+        'end'
+      );
+      onApplyTopology(patch.walls, patch.zones, true);
+    };
+
+    const setEndpointCoord = (endpoint: 'start' | 'end', axis: 'x' | 'y', value: number) => {
+      const oldPt = selectedWall[endpoint];
+      const newPt = { ...oldPt, [axis]: value };
+      const patch = moveConnectedVertex(
+        project,
+        oldPt,
+        newPt,
+        keepConnected,
+        selectedWall.id,
+        endpoint
+      );
+      onApplyTopology(patch.walls, patch.zones, true);
+    };
+
+    const nudgeWall = (dx: number, dy: number) => {
+      const patch = moveWallWithConnections(project, selectedWall.id, { x: dx, y: dy }, keepConnected);
+      onApplyTopology(patch.walls, patch.zones, true);
     };
 
     const addOpening = (type: OpeningType) => {
@@ -328,6 +455,147 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               className="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 tabular-nums"
             />
           </label>
+        </div>
+
+        {/* Ajuste Fino & Posição */}
+        <div className="space-y-2.5 rounded-lg border border-sky-200 bg-sky-50/50 p-2.5">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-slate-800">Ajuste Fino & Posição</span>
+            <span className="text-[10px] font-medium text-sky-800">
+              {keepConnected ? 'Quinas Unidas' : 'Ponta Isolada'}
+            </span>
+          </div>
+
+          <div>
+            <div className="mb-1 text-[11px] text-slate-500">Comprimento rápido:</div>
+            <div className="grid grid-cols-4 gap-1 text-[10px] font-semibold">
+              {[-0.1, -0.01, 0.01, 0.1].map((delta) => (
+                <button
+                  key={delta}
+                  type="button"
+                  onClick={() => resizeWallLength(length + delta)}
+                  className="rounded border border-slate-300 bg-white py-1 hover:bg-sky-50 tabular-nums"
+                >
+                  {delta > 0 ? `+${Math.round(delta * 100)}cm` : `${Math.round(delta * 100)}cm`}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] text-slate-500">Ângulo (°)</span>
+              <input
+                type="number"
+                step="0.05"
+                value={angleDeg}
+                onChange={(e) => rotateWallAngle(Number(e.target.value) || 0)}
+                className="w-20 rounded border border-slate-300 bg-white px-2 py-0.5 text-right tabular-nums"
+              />
+            </div>
+            <div className="grid grid-cols-4 gap-1 text-[10px] font-semibold">
+              {[-0.5, -0.1, 0.1, 0.5].map((delta) => (
+                <button
+                  key={delta}
+                  type="button"
+                  onClick={() => rotateWallAngle(angleDeg + delta)}
+                  className="rounded border border-slate-300 bg-white py-1 hover:bg-sky-50 tabular-nums"
+                >
+                  {delta > 0 ? `+${delta}°` : `${delta}°`}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+            <label className="block">
+              <span className="text-slate-500">Início X (m)</span>
+              <input
+                type="number"
+                step="0.01"
+                value={roundM(selectedWall.start.x, 3)}
+                onChange={(e) => setEndpointCoord('start', 'x', Number(e.target.value) || 0)}
+                className="mt-0.5 w-full rounded border border-slate-300 bg-white px-1.5 py-1 tabular-nums"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-500">Início Y (m)</span>
+              <input
+                type="number"
+                step="0.01"
+                value={roundM(selectedWall.start.y, 3)}
+                onChange={(e) => setEndpointCoord('start', 'y', Number(e.target.value) || 0)}
+                className="mt-0.5 w-full rounded border border-slate-300 bg-white px-1.5 py-1 tabular-nums"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-500">Fim X (m)</span>
+              <input
+                type="number"
+                step="0.01"
+                value={roundM(selectedWall.end.x, 3)}
+                onChange={(e) => setEndpointCoord('end', 'x', Number(e.target.value) || 0)}
+                className="mt-0.5 w-full rounded border border-slate-300 bg-white px-1.5 py-1 tabular-nums"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-500">Fim Y (m)</span>
+              <input
+                type="number"
+                step="0.01"
+                value={roundM(selectedWall.end.y, 3)}
+                onChange={(e) => setEndpointCoord('end', 'y', Number(e.target.value) || 0)}
+                className="mt-0.5 w-full rounded border border-slate-300 bg-white px-1.5 py-1 tabular-nums"
+              />
+            </label>
+          </div>
+
+          <div>
+            <div className="mb-1 text-[11px] text-slate-500">Mover parede inteira (5 cm):</div>
+            <div className="grid grid-cols-4 gap-1">
+              <button
+                type="button"
+                onClick={() => nudgeWall(-0.05, 0)}
+                className="flex items-center justify-center rounded border border-slate-300 bg-white py-1.5 hover:bg-sky-50"
+                title="Esquerda 5cm"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => nudgeWall(0, -0.05)}
+                className="flex items-center justify-center rounded border border-slate-300 bg-white py-1.5 hover:bg-sky-50"
+                title="Cima 5cm"
+              >
+                <ArrowUp className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => nudgeWall(0, 0.05)}
+                className="flex items-center justify-center rounded border border-slate-300 bg-white py-1.5 hover:bg-sky-50"
+                title="Baixo 5cm"
+              >
+                <ArrowDown className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => nudgeWall(0.05, 0)}
+                className="flex items-center justify-center rounded border border-slate-300 bg-white py-1.5 hover:bg-sky-50"
+                title="Direita 5cm"
+              >
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onWeldCorners}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 font-semibold text-emerald-900 hover:bg-emerald-100"
+          >
+            <Link2 className="h-3.5 w-3.5" />
+            Soldar Quinas Próximas & Gerar Terreno
+          </button>
         </div>
 
         {/* Faces A e B + Foto Real */}

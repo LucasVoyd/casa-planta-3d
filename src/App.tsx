@@ -29,8 +29,18 @@ import {
   type SavedMeasurement,
   type SelectionTarget,
   type Tool2D,
+  type Wall,
+  type WallKind,
+  type Zone,
 } from './types/plan';
-import { mergeOverlappingWalls, roundM, uid } from './utils/geometry';
+import {
+  mergeOverlappingWalls,
+  moveWallWithConnections,
+  offsetPolygonInward,
+  roundM,
+  uid,
+  weldNearbyWallCorners,
+} from './utils/geometry';
 import { createSampleHouseProject } from './utils/sampleProject';
 import {
   clearAllStorage,
@@ -50,6 +60,7 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('2d');
   const [tool, setTool] = useState<Tool2D>('select');
+  const [keepConnected, setKeepConnected] = useState(true);
   const [selection, setSelection] = useState<SelectionTarget>(null);
   const [wizardMode, setWizardMode] = useState<WizardMode>(null);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
@@ -97,19 +108,29 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [project, hydrated]);
 
-  const commitProject = useCallback((updater: (prev: ProjectData) => ProjectData, recordUndo = true) => {
-    setProject((prev) => {
-      const next = updater(prev);
-      if (next === prev) return prev;
-      if (recordUndo) {
-        historyPastRef.current = [...historyPastRef.current.slice(-29), prev];
-        historyFutureRef.current = [];
-        setCanUndo(true);
-        setCanRedo(false);
-      }
-      return next;
-    });
-  }, []);
+  const commitProject = useCallback(
+    (
+      updater: (prev: ProjectData) => ProjectData,
+      recordUndo = true,
+      explicitSnapshotForUndo?: ProjectData
+    ) => {
+      setProject((prev) => {
+        const next = updater(prev);
+        if (next === prev && !explicitSnapshotForUndo) return prev;
+        if (recordUndo) {
+          historyPastRef.current = [
+            ...historyPastRef.current.slice(-29),
+            explicitSnapshotForUndo ?? prev,
+          ];
+          historyFutureRef.current = [];
+          setCanUndo(true);
+          setCanRedo(false);
+        }
+        return next;
+      });
+    },
+    []
+  );
 
   const handleUndo = useCallback(() => {
     const past = historyPastRef.current;
@@ -139,6 +160,10 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
+      const isEditingText =
+        activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         if (e.shiftKey) {
           e.preventDefault();
@@ -147,16 +172,82 @@ export default function App() {
           e.preventDefault();
           handleUndo();
         }
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();
         handleRedo();
-      } else if (e.key === 'Escape') {
-        setTool('select');
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (tool !== 'select') {
+          setTool('select');
+        } else {
+          setSelection(null);
+        }
+        return;
+      }
+
+      if (isEditingText) return;
+
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selection) {
+        if (selection.type === 'wall') {
+          e.preventDefault();
+          commitProject((p) => ({ ...p, walls: p.walls.filter((w) => w.id !== selection.id) }));
+          setSelection(null);
+        } else if (selection.type === 'item') {
+          e.preventDefault();
+          commitProject((p) => ({ ...p, items: p.items.filter((it) => it.id !== selection.id) }));
+          setSelection(null);
+        } else if (selection.type === 'pin') {
+          e.preventDefault();
+          commitProject((p) => ({ ...p, photoPins: p.photoPins.filter((pn) => pn.id !== selection.id) }));
+          setSelection(null);
+        }
+        return;
+      }
+
+      if (
+        selection &&
+        (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+      ) {
+        const step = e.shiftKey ? 0.1 : e.altKey ? 0.001 : 0.01;
+        const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+        const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+
+        if (selection.type === 'wall') {
+          e.preventDefault();
+          commitProject((p) => {
+            const patch = moveWallWithConnections(p, selection.id, { x: dx, y: dy }, keepConnected);
+            return { ...p, walls: patch.walls, zones: patch.zones };
+          });
+        } else if (selection.type === 'item') {
+          e.preventDefault();
+          commitProject((p) => ({
+            ...p,
+            items: p.items.map((it) =>
+              it.id === selection.id
+                ? { ...it, x: roundM(it.x + dx, 4), y: roundM(it.y + dy, 4) }
+                : it
+            ),
+          }));
+        } else if (selection.type === 'satellite' && !project.satellite.locked) {
+          e.preventDefault();
+          commitProject((p) => ({
+            ...p,
+            satellite: {
+              ...p.satellite,
+              offsetX: roundM(p.satellite.offsetX + dx, 4),
+              offsetY: roundM(p.satellite.offsetY + dy, 4),
+            },
+          }));
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo]);
+  }, [handleUndo, handleRedo, tool, selection, keepConnected, project.satellite.locked, commitProject]);
 
   const saveMedia = useCallback(async (id: string, dataUrl: string) => {
     setMediaMap((prev) => ({ ...prev, [id]: dataUrl }));
@@ -239,6 +330,130 @@ export default function App() {
     const id = face.photoRawId ?? face.photoTextureId;
     return id ? mediaMap[id] ?? null : null;
   })();
+
+  const handleApplyTopology = useCallback(
+    (walls: Wall[], zones: Zone[], recordUndo: boolean, snapshotForUndo?: ProjectData) => {
+      commitProject((p) => ({ ...p, walls, zones }), recordUndo, snapshotForUndo);
+    },
+    [commitProject]
+  );
+
+  const handleWeldCorners = useCallback(() => {
+    commitProject((p) => {
+      const res = weldNearbyWallCorners(p, 0.35);
+      return { ...p, walls: res.walls, zones: res.zones };
+    });
+  }, [commitProject]);
+
+  const handleCompleteClosedLoop = useCallback(
+    (points: Point2D[], kind: WallKind) => {
+      if (points.length < 3) return;
+      commitProject((p) => {
+        const res = weldNearbyWallCorners(p, 0.08);
+        if (kind === 'perimeter') {
+          return { ...p, walls: res.walls, zones: res.zones };
+        }
+        if (kind === 'wall') {
+          const innerPts = offsetPolygonInward(points, p.defaults.wallThickness / 2).map((pt) => ({
+            x: roundM(pt.x, 4),
+            y: roundM(pt.y, 4),
+          }));
+          const newZone: Zone = {
+            id: uid('zone'),
+            name: `Cômodo ${p.zones.filter((z) => z.environment === 'internal').length + 1}`,
+            environment: 'internal',
+            category: 'other',
+            points: innerPts,
+            floorColor: '#F1F5F9',
+            floorTexture: 'ceramic',
+            hasCeiling: true,
+            ceilingHeight: p.defaults.wallHeight,
+            baseboardExcluded: false,
+          };
+          return { ...p, walls: res.walls, zones: [...res.zones, newZone] };
+        }
+        return { ...p, walls: res.walls };
+      });
+    },
+    [commitProject]
+  );
+
+  const renderInspector = (isMobile: boolean) => (
+    <InspectorPanel
+      project={project}
+      selection={selection}
+      mediaMap={mediaMap}
+      keepConnected={keepConnected}
+      onUpdateWall={(wallId, updater) =>
+        commitProject((p) => ({
+          ...p,
+          walls: p.walls.map((w) => (w.id === wallId ? updater(w) : w)),
+        }))
+      }
+      onApplyTopology={(walls, zones, recordUndo) => handleApplyTopology(walls, zones, recordUndo)}
+      onWeldCorners={handleWeldCorners}
+      onDeleteWall={(wallId) => {
+        commitProject((p) => ({ ...p, walls: p.walls.filter((w) => w.id !== wallId) }));
+        setSelection(null);
+        if (isMobile) setMobileInspectorOpen(false);
+      }}
+      onUpdateZone={(zoneId, updater) =>
+        commitProject((p) => ({
+          ...p,
+          zones: p.zones.map((z) => (z.id === zoneId ? updater(z) : z)),
+        }))
+      }
+      onDeleteZone={(zoneId) => {
+        commitProject((p) => ({ ...p, zones: p.zones.filter((z) => z.id !== zoneId) }));
+        setSelection(null);
+        if (isMobile) setMobileInspectorOpen(false);
+      }}
+      onUpdateItem={(itemId, updater) =>
+        commitProject((p) => ({
+          ...p,
+          items: p.items.map((it) => (it.id === itemId ? updater(it) : it)),
+        }))
+      }
+      onDeleteItem={(itemId) => {
+        commitProject((p) => ({ ...p, items: p.items.filter((it) => it.id !== itemId) }));
+        setSelection(null);
+        if (isMobile) setMobileInspectorOpen(false);
+      }}
+      onDeletePin={(pinId) => {
+        commitProject((p) => ({ ...p, photoPins: p.photoPins.filter((pn) => pn.id !== pinId) }));
+        setSelection(null);
+        if (isMobile) setMobileInspectorOpen(false);
+      }}
+      onUpdateSatellite={async (patch: Partial<SatelliteUnderlay>, newMediaDataUrl?: string) => {
+        if (newMediaDataUrl) {
+          const mId = uid('sat');
+          await saveMedia(mId, newMediaDataUrl);
+          commitProject((p) => ({
+            ...p,
+            satellite: { ...p.satellite, ...patch, mediaId: mId },
+          }));
+        } else {
+          commitProject((p) => ({
+            ...p,
+            satellite: { ...p.satellite, ...patch },
+          }));
+        }
+      }}
+      onStartCalibrateSatellite={() => {
+        setTool('calibrate-satellite');
+        if (isMobile) setMobileInspectorOpen(false);
+      }}
+      onStartAlignSatellite={() => {
+        setTool('align-satellite');
+        if (isMobile) setMobileInspectorOpen(false);
+      }}
+      onOpenPhotoRectifier={(wallId, side) => setPhotoModal({ wallId, side })}
+      onClearSelection={() => {
+        if (isMobile) setMobileInspectorOpen(false);
+        else setSelection(null);
+      }}
+    />
+  );
 
   return (
     <div className="flex h-full flex-col bg-slate-50 text-slate-900">
@@ -357,23 +572,33 @@ export default function App() {
                 mediaMap={mediaMap}
                 tool={tool}
                 selection={selection}
+                keepConnected={keepConnected}
+                onToggleKeepConnected={() => setKeepConnected((v) => !v)}
                 onSelectTool={setTool}
                 onSelect={handleSelect}
                 onAddWall={(w) => {
                   commitProject((p) => ({ ...p, walls: [...p.walls, w] }));
                   setSelection({ type: 'wall', id: w.id });
                 }}
-                onUpdateWall={(wallId, updater) =>
-                  commitProject((p) => ({
-                    ...p,
-                    walls: p.walls.map((w) => (w.id === wallId ? updater(w) : w)),
-                  }))
+                onCompleteClosedLoop={handleCompleteClosedLoop}
+                onApplyTopology={handleApplyTopology}
+                onUpdateItem={(itemId, updater, recordUndo = true) =>
+                  commitProject(
+                    (p) => ({
+                      ...p,
+                      items: p.items.map((it) => (it.id === itemId ? updater(it) : it)),
+                    }),
+                    recordUndo
+                  )
                 }
-                onUpdateItem={(itemId, updater) =>
-                  commitProject((p) => ({
-                    ...p,
-                    items: p.items.map((it) => (it.id === itemId ? updater(it) : it)),
-                  }))
+                onUpdateSatellite={(patch, recordUndo = true) =>
+                  commitProject(
+                    (p) => ({
+                      ...p,
+                      satellite: { ...p.satellite, ...patch },
+                    }),
+                    recordUndo
+                  )
                 }
                 onSaveMeasurement={(m: SavedMeasurement) => {
                   commitProject((p) => ({ ...p, measurements: [...p.measurements, m] }));
@@ -393,6 +618,15 @@ export default function App() {
                       ...p.satellite,
                       widthM: roundM(p.satellite.widthM * factor, 2),
                       heightM: roundM(p.satellite.heightM * factor, 2),
+                    },
+                  }));
+                }}
+                onAlignSatelliteByAngle={(deltaDeg) => {
+                  commitProject((p) => ({
+                    ...p,
+                    satellite: {
+                      ...p.satellite,
+                      rotationDeg: roundM(p.satellite.rotationDeg + deltaDeg, 2),
                     },
                   }));
                 }}
@@ -418,75 +652,7 @@ export default function App() {
 
             {/* Sidebar Desktop */}
             <aside className="no-print hidden w-80 shrink-0 overflow-y-auto border-l border-slate-200 bg-white md:block">
-              <InspectorPanel
-                project={project}
-                selection={selection}
-                mediaMap={mediaMap}
-                onUpdateWall={(wallId, updater) =>
-                  commitProject((p) => ({
-                    ...p,
-                    walls: p.walls.map((w) => (w.id === wallId ? updater(w) : w)),
-                  }))
-                }
-                onDeleteWall={(wallId) => {
-                  commitProject((p) => ({
-                    ...p,
-                    walls: p.walls.filter((w) => w.id !== wallId),
-                  }));
-                  setSelection(null);
-                }}
-                onUpdateZone={(zoneId, updater) =>
-                  commitProject((p) => ({
-                    ...p,
-                    zones: p.zones.map((z) => (z.id === zoneId ? updater(z) : z)),
-                  }))
-                }
-                onDeleteZone={(zoneId) => {
-                  commitProject((p) => ({
-                    ...p,
-                    zones: p.zones.filter((z) => z.id !== zoneId),
-                  }));
-                  setSelection(null);
-                }}
-                onUpdateItem={(itemId, updater) =>
-                  commitProject((p) => ({
-                    ...p,
-                    items: p.items.map((it) => (it.id === itemId ? updater(it) : it)),
-                  }))
-                }
-                onDeleteItem={(itemId) => {
-                  commitProject((p) => ({
-                    ...p,
-                    items: p.items.filter((it) => it.id !== itemId),
-                  }));
-                  setSelection(null);
-                }}
-                onDeletePin={(pinId) => {
-                  commitProject((p) => ({
-                    ...p,
-                    photoPins: p.photoPins.filter((pn) => pn.id !== pinId),
-                  }));
-                  setSelection(null);
-                }}
-                onUpdateSatellite={async (patch: Partial<SatelliteUnderlay>, newMediaDataUrl?: string) => {
-                  if (newMediaDataUrl) {
-                    const mId = uid('sat');
-                    await saveMedia(mId, newMediaDataUrl);
-                    commitProject((p) => ({
-                      ...p,
-                      satellite: { ...p.satellite, ...patch, mediaId: mId },
-                    }));
-                  } else {
-                    commitProject((p) => ({
-                      ...p,
-                      satellite: { ...p.satellite, ...patch },
-                    }));
-                  }
-                }}
-                onStartCalibrateSatellite={() => setTool('calibrate-satellite')}
-                onOpenPhotoRectifier={(wallId, side) => setPhotoModal({ wallId, side })}
-                onClearSelection={() => setSelection(null)}
-              />
+              {renderInspector(false)}
             </aside>
 
             {/* Bottom Sheet Mobile */}
@@ -502,70 +668,7 @@ export default function App() {
                     Fechar
                   </button>
                 </div>
-                <InspectorPanel
-                  project={project}
-                  selection={selection}
-                  mediaMap={mediaMap}
-                  onUpdateWall={(wallId, updater) =>
-                    commitProject((p) => ({
-                      ...p,
-                      walls: p.walls.map((w) => (w.id === wallId ? updater(w) : w)),
-                    }))
-                  }
-                  onDeleteWall={(wallId) => {
-                    commitProject((p) => ({ ...p, walls: p.walls.filter((w) => w.id !== wallId) }));
-                    setSelection(null);
-                    setMobileInspectorOpen(false);
-                  }}
-                  onUpdateZone={(zoneId, updater) =>
-                    commitProject((p) => ({
-                      ...p,
-                      zones: p.zones.map((z) => (z.id === zoneId ? updater(z) : z)),
-                    }))
-                  }
-                  onDeleteZone={(zoneId) => {
-                    commitProject((p) => ({ ...p, zones: p.zones.filter((z) => z.id !== zoneId) }));
-                    setSelection(null);
-                    setMobileInspectorOpen(false);
-                  }}
-                  onUpdateItem={(itemId, updater) =>
-                    commitProject((p) => ({
-                      ...p,
-                      items: p.items.map((it) => (it.id === itemId ? updater(it) : it)),
-                    }))
-                  }
-                  onDeleteItem={(itemId) => {
-                    commitProject((p) => ({ ...p, items: p.items.filter((it) => it.id !== itemId) }));
-                    setSelection(null);
-                    setMobileInspectorOpen(false);
-                  }}
-                  onDeletePin={(pinId) => {
-                    commitProject((p) => ({
-                      ...p,
-                      photoPins: p.photoPins.filter((pn) => pn.id !== pinId),
-                    }));
-                    setSelection(null);
-                    setMobileInspectorOpen(false);
-                  }}
-                  onUpdateSatellite={async (patch, newMediaDataUrl) => {
-                    if (newMediaDataUrl) {
-                      const mId = uid('sat');
-                      await saveMedia(mId, newMediaDataUrl);
-                      commitProject((p) => ({
-                        ...p,
-                        satellite: { ...p.satellite, ...patch, mediaId: mId },
-                      }));
-                    } else {
-                      commitProject((p) => ({ ...p, satellite: { ...p.satellite, ...patch } }));
-                    }
-                  }}
-                  onStartCalibrateSatellite={() => {
-                    setTool('calibrate-satellite');
-                    setMobileInspectorOpen(false);
-                  }}
-                  onOpenPhotoRectifier={(wallId, side) => setPhotoModal({ wallId, side })}
-                  onClearSelection={() => setMobileInspectorOpen(false)}
-                />
+                {renderInspector(true)}
               </div>
             )}
           </>

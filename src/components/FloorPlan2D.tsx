@@ -3,10 +3,12 @@ import {
   Camera,
   Check,
   Compass,
+  Crosshair,
   Eye,
   Grid,
   Home,
   Layers,
+  Link2,
   Maximize2,
   MousePointer,
   PenLine,
@@ -15,6 +17,7 @@ import {
   Satellite,
   Sofa,
   Sparkles,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -22,12 +25,14 @@ import type {
   PhotoPin,
   Point2D,
   ProjectData,
+  SatelliteUnderlay,
   SavedMeasurement,
   SceneItem,
   SelectionTarget,
   Tool2D,
   Wall,
   WallKind,
+  Zone,
 } from '../types/plan';
 import {
   collectSnapPoints,
@@ -39,6 +44,8 @@ import {
   getOpeningMetrics,
   getWallPolygon,
   getWallVector,
+  moveConnectedVertex,
+  moveWallWithConnections,
   polygonArea,
   polygonCentroid,
   roundM,
@@ -52,14 +59,19 @@ interface FloorPlan2DProps {
   mediaMap: Record<string, string>;
   tool: Tool2D;
   selection: SelectionTarget;
+  keepConnected: boolean;
+  onToggleKeepConnected: () => void;
   onSelectTool: (t: Tool2D) => void;
   onSelect: (sel: SelectionTarget) => void;
   onAddWall: (wall: Wall) => void;
-  onUpdateWall: (wallId: string, updater: (w: Wall) => Wall) => void;
-  onUpdateItem: (itemId: string, updater: (it: SceneItem) => SceneItem) => void;
+  onCompleteClosedLoop: (points: Point2D[], kind: WallKind) => void;
+  onApplyTopology: (walls: Wall[], zones: Zone[], recordUndo: boolean, snapshotForUndo?: ProjectData) => void;
+  onUpdateItem: (itemId: string, updater: (it: SceneItem) => SceneItem, recordUndo?: boolean) => void;
+  onUpdateSatellite: (patch: Partial<SatelliteUnderlay>, recordUndo?: boolean) => void;
   onSaveMeasurement: (m: SavedMeasurement) => void;
   onAddPhotoPin: (pin: PhotoPin, dataUrl: string) => void;
   onCalibrateSatellite: (pixelSpanWorldM: number, realMeters: number) => void;
+  onAlignSatelliteByAngle: (deltaDeg: number) => void;
   onOpenWizard: (mode: 'lot' | 'room' | 'catalog') => void;
   onLoadSample: () => void;
 }
@@ -69,23 +81,28 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
   mediaMap,
   tool,
   selection,
+  keepConnected,
+  onToggleKeepConnected,
   onSelectTool,
   onSelect,
   onAddWall,
-  onUpdateWall,
+  onCompleteClosedLoop,
+  onApplyTopology,
   onUpdateItem,
+  onUpdateSatellite,
   onSaveMeasurement,
   onAddPhotoPin,
   onCalibrateSatellite,
+  onAlignSatelliteByAngle,
   onOpenWizard,
   onLoadSample,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const pinFileRef = useRef<HTMLInputElement | null>(null);
 
-  // Viewport: world meters -> screen pixels: sx = panX + x * pxPerM
   const [pxPerM, setPxPerM] = useState(26);
   const [pan, setPan] = useState<Point2D>({ x: 160, y: 80 });
+  const [orthoLock, setOrthoLock] = useState(false);
   const [layers, setLayers] = useState({
     satellite: true,
     external: true,
@@ -96,12 +113,13 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     grid: true,
   });
   const [showLayerMenu, setShowLayerMenu] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
 
   const [cursorWorld, setCursorWorld] = useState<Point2D | null>(null);
-  const [snapPreview, setSnapPreview] = useState<Point2D | null>(null);
+  const [snapPreview, setSnapPreview] = useState<{ pt: Point2D; isCloseLoop: boolean } | null>(null);
 
-  // Estados de ferramentas ativas
-  const [wallDraftStart, setWallDraftStart] = useState<Point2D | null>(null);
+  // Cadeia de pontos para traçado contínuo e fechamento automático de polígono
+  const [chainPoints, setChainPoints] = useState<Point2D[]>([]);
   const [measureA, setMeasureA] = useState<Point2D | null>(null);
   const [measureB, setMeasureB] = useState<Point2D | null>(null);
   const [measureLabel, setMeasureLabel] = useState('Vão Livre Medido');
@@ -110,15 +128,70 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
   const [calB, setCalB] = useState<Point2D | null>(null);
   const [calRealM, setCalRealM] = useState(15);
 
+  const [alignA, setAlignA] = useState<Point2D | null>(null);
+  const [alignB, setAlignB] = useState<Point2D | null>(null);
+
   const [pendingPinPt, setPendingPinPt] = useState<Point2D | null>(null);
 
-  // Dragging state
   const dragRef = useRef<
     | { kind: 'pan'; startClientX: number; startClientY: number; startPanX: number; startPanY: number }
     | { kind: 'item'; itemId: string; offsetX: number; offsetY: number }
-    | { kind: 'wallEnd'; wallId: string; endpoint: 'start' | 'end' }
+    | {
+        kind: 'vertexMove';
+        wallId: string;
+        endpoint: 'start' | 'end';
+        originPt: Point2D;
+        snapshot: ProjectData;
+        didMove: boolean;
+      }
+    | {
+        kind: 'wallMove';
+        wallId: string;
+        startWorld: Point2D;
+        snapshot: ProjectData;
+        didMove: boolean;
+      }
+    | {
+        kind: 'satelliteMove';
+        startWorld: Point2D;
+        initOffsetX: number;
+        initOffsetY: number;
+      }
     | null
   >(null);
+
+  const clearDraftStates = () => {
+    setChainPoints([]);
+    setMeasureA(null);
+    setMeasureB(null);
+    setCalA(null);
+    setCalB(null);
+    setAlignA(null);
+    setAlignB(null);
+    setPendingPinPt(null);
+    setSnapPreview(null);
+  };
+
+  // Sempre que voltar para 'select', garante limpeza de qualquer traço temporário
+  useEffect(() => {
+    if (tool === 'select') {
+      clearDraftStates();
+    } else {
+      // Limpa rascunhos ao trocar entre ferramentas
+      setChainPoints([]);
+      setMeasureA(null);
+      setMeasureB(null);
+      setCalA(null);
+      setCalB(null);
+      setAlignA(null);
+      setAlignB(null);
+    }
+  }, [tool]);
+
+  const cancelToolToSelect = () => {
+    clearDraftStates();
+    onSelectTool('select');
+  };
 
   const snapPoints = useMemo(() => collectSnapPoints(project), [project]);
 
@@ -135,9 +208,18 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     const pts: Point2D[] = [];
     project.walls.forEach((w) => pts.push(w.start, w.end));
     project.zones.forEach((z) => pts.push(...z.points));
+    if (pts.length === 0 && project.satellite.mediaId) {
+      pts.push(
+        { x: project.satellite.offsetX, y: project.satellite.offsetY },
+        {
+          x: project.satellite.offsetX + project.satellite.widthM,
+          y: project.satellite.offsetY + project.satellite.heightM,
+        }
+      );
+    }
     if (pts.length === 0) {
-      setPxPerM(34);
-      setPan({ x: box.width * 0.25, y: box.height * 0.25 });
+      setPxPerM(30);
+      setPan({ x: box.width * 0.25, y: box.height * 0.2 });
       return;
     }
     let minX = Infinity;
@@ -174,25 +256,95 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     };
   };
 
-  const resolveCursorPoint = (raw: Point2D, orthogonalTo?: Point2D | null): Point2D => {
-    const snapped = findNearestSnapPoint(raw, snapPoints, 14 / pxPerM);
-    if (snapped) {
-      setSnapPreview(snapped);
-      return snapped;
+  const resolveCursorPoint = (
+    raw: Point2D,
+    orthogonalTo?: Point2D | null,
+    opts?: { bypassSnap?: boolean; forceOrtho?: boolean; checkCloseLoop?: boolean }
+  ): Point2D => {
+    // 1. Fechamento prioritário no ponto inicial da cadeia atual
+    if (!opts?.bypassSnap && opts?.checkCloseLoop && chainPoints.length >= 3) {
+      const firstPt = chainPoints[0];
+      if (dist2D(raw, firstPt) <= 22 / pxPerM) {
+        setSnapPreview({ pt: firstPt, isCloseLoop: true });
+        return firstPt;
+      }
     }
+
+    // 2. Snap magnético para vértices/faces existentes (desligado se segurar Ctrl)
+    if (!opts?.bypassSnap) {
+      const snapped = findNearestSnapPoint(raw, snapPoints, 16 / pxPerM);
+      if (snapped) {
+        setSnapPreview({ pt: snapped, isCloseLoop: false });
+        return snapped;
+      }
+    }
+
     setSnapPreview(null);
-    let p = { x: snapValue(raw.x, 0.05), y: snapValue(raw.y, 0.05) };
+    // Ajuste fino milimétrico (1 mm) em vez de 5 cm!
+    let p = { x: snapValue(raw.x, 0.001), y: snapValue(raw.y, 0.001) };
+
     if (orthogonalTo) {
       const dx = Math.abs(p.x - orthogonalTo.x);
       const dy = Math.abs(p.y - orthogonalTo.y);
-      if (dx < 0.25 && dy > 0.3) p = { x: orthogonalTo.x, y: p.y };
-      else if (dy < 0.25 && dx > 0.3) p = { x: p.x, y: orthogonalTo.y };
+      const useStrictOrtho = orthoLock || opts?.forceOrtho;
+      if (useStrictOrtho) {
+        p = dx >= dy ? { x: p.x, y: orthogonalTo.y } : { x: orthogonalTo.x, y: p.y };
+      } else {
+        // Snap suave de 90° apenas quando muito próximo (< 8 px)
+        const orthoThreshold = 8 / pxPerM;
+        if (dx < orthoThreshold && dy > 0.2) p = { x: orthogonalTo.x, y: p.y };
+        else if (dy < orthoThreshold && dx > 0.2) p = { x: p.x, y: orthogonalTo.y };
+      }
     }
     return p;
   };
 
+  const activeDrawKind: WallKind =
+    tool === 'draw-perimeter'
+      ? 'perimeter'
+      : tool === 'draw-half-wall'
+        ? 'half-wall'
+        : 'wall';
+
+  const makeSegmentWall = (startPt: Point2D, endPt: Point2D, kind: WallKind): Wall => ({
+    id: uid('wall'),
+    name:
+      kind === 'perimeter'
+        ? `Muro ${project.walls.filter((w) => w.kind === 'perimeter').length + 1}`
+        : kind === 'half-wall'
+          ? 'Mureta'
+          : `Parede ${project.walls.filter((w) => w.kind === 'wall').length + 1}`,
+    kind,
+    start: { x: roundM(startPt.x, 4), y: roundM(startPt.y, 4) },
+    end: { x: roundM(endPt.x, 4), y: roundM(endPt.y, 4) },
+    thickness: kind === 'perimeter' ? project.defaults.perimeterThickness : project.defaults.wallThickness,
+    height:
+      kind === 'perimeter'
+        ? project.defaults.perimeterHeight
+        : kind === 'half-wall'
+          ? 1.1
+          : project.defaults.wallHeight,
+    sideA: { color: '#F8FAFC', paintable: true },
+    sideB: { color: kind === 'perimeter' ? '#CBD5E1' : '#F8FAFC', paintable: true },
+    openings: [],
+  });
+
+  const handleClosePolygonNow = () => {
+    if (chainPoints.length < 3) return;
+    const first = chainPoints[0];
+    const last = chainPoints[chainPoints.length - 1];
+    if (dist2D(last, first) >= 0.1) {
+      onAddWall(makeSegmentWall(last, first, activeDrawKind));
+    }
+    onCompleteClosedLoop(chainPoints, activeDrawKind);
+    cancelToolToSelect();
+  };
+
   const handleSvgPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (e.button === 1 || e.shiftKey) {
+    // Botão do meio faz pan
+    if (e.button === 1) {
+      e.preventDefault();
+      setIsPanning(true);
       dragRef.current = {
         kind: 'pan',
         startClientX: e.clientX,
@@ -203,46 +355,47 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
       return;
     }
 
+    // Qualquer outro botão que não seja esquerdo (ex: botão direito = 2) NUNCA desenha!
+    if (e.button !== 0) {
+      return;
+    }
+
     const raw = clientToWorld(e.clientX, e.clientY);
 
     if (tool === 'draw-wall' || tool === 'draw-perimeter' || tool === 'draw-half-wall') {
-      const pt = resolveCursorPoint(raw, wallDraftStart);
-      if (!wallDraftStart) {
-        setWallDraftStart(pt);
-      } else {
-        if (dist2D(wallDraftStart, pt) >= 0.15) {
-          const kind: WallKind =
-            tool === 'draw-perimeter'
-              ? 'perimeter'
-              : tool === 'draw-half-wall'
-                ? 'half-wall'
-                : 'wall';
-          const newWall: Wall = {
-            id: uid('wall'),
-            name:
-              kind === 'perimeter'
-                ? `Muro ${project.walls.filter((w) => w.kind === 'perimeter').length + 1}`
-                : kind === 'half-wall'
-                  ? 'Mureta'
-                  : `Parede ${project.walls.filter((w) => w.kind === 'wall').length + 1}`,
-            kind,
-            start: wallDraftStart,
-            end: pt,
-            thickness: kind === 'perimeter' ? project.defaults.perimeterThickness : project.defaults.wallThickness,
-            height: kind === 'perimeter' ? project.defaults.perimeterHeight : kind === 'half-wall' ? 1.1 : project.defaults.wallHeight,
-            sideA: { color: '#F8FAFC', paintable: true },
-            sideB: { color: kind === 'perimeter' ? '#CBD5E1' : '#F8FAFC', paintable: true },
-            openings: [],
-          };
-          onAddWall(newWall);
-          setWallDraftStart(pt); // continua encadeado; ESC ou duplo clique encerra
-        }
+      const prevPt = chainPoints.length > 0 ? chainPoints[chainPoints.length - 1] : null;
+      const pt = resolveCursorPoint(raw, prevPt, {
+        bypassSnap: e.ctrlKey,
+        forceOrtho: e.shiftKey,
+        checkCloseLoop: true,
+      });
+
+      if (chainPoints.length === 0) {
+        setChainPoints([pt]);
+        return;
+      }
+
+      // Verifica se fechou no 1º vértice da cadeia
+      if (chainPoints.length >= 3 && dist2D(pt, chainPoints[0]) <= 0.04) {
+        const closingWall = makeSegmentWall(prevPt!, chainPoints[0], activeDrawKind);
+        onAddWall(closingWall);
+        onCompleteClosedLoop(chainPoints, activeDrawKind);
+        cancelToolToSelect();
+        return;
+      }
+
+      if (prevPt && dist2D(prevPt, pt) >= 0.1) {
+        onAddWall(makeSegmentWall(prevPt, pt, activeDrawKind));
+        setChainPoints((prev) => [...prev, pt]);
       }
       return;
     }
 
     if (tool === 'measure') {
-      const pt = resolveCursorPoint(raw, measureA);
+      const pt = resolveCursorPoint(raw, measureA, {
+        bypassSnap: e.ctrlKey,
+        forceOrtho: e.shiftKey,
+      });
       if (!measureA || (measureA && measureB)) {
         setMeasureA(pt);
         setMeasureB(null);
@@ -262,6 +415,16 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
       return;
     }
 
+    if (tool === 'align-satellite') {
+      if (!alignA || (alignA && alignB)) {
+        setAlignA(raw);
+        setAlignB(null);
+      } else {
+        setAlignB(raw);
+      }
+      return;
+    }
+
     if (tool === 'add-pin') {
       setPendingPinPt(resolveCursorPoint(raw));
       pinFileRef.current?.click();
@@ -270,6 +433,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
 
     // Tool 'select': clicar no fundo limpa seleção e inicia pan
     onSelect(null);
+    setIsPanning(true);
     dragRef.current = {
       kind: 'pan',
       startClientX: e.clientX,
@@ -281,13 +445,26 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
 
   const handleSvgPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     const raw = clientToWorld(e.clientX, e.clientY);
-    const ortho =
+    const prevChainPt = chainPoints.length > 0 ? chainPoints[chainPoints.length - 1] : null;
+    const orthoBase =
       tool === 'draw-wall' || tool === 'draw-perimeter' || tool === 'draw-half-wall'
-        ? wallDraftStart
+        ? prevChainPt
         : tool === 'measure'
           ? measureA
           : null;
-    setCursorWorld(resolveCursorPoint(raw, ortho));
+
+    if (tool !== 'select') {
+      setCursorWorld(
+        resolveCursorPoint(raw, orthoBase, {
+          bypassSnap: e.ctrlKey,
+          forceOrtho: e.shiftKey,
+          checkCloseLoop: tool === 'draw-wall' || tool === 'draw-perimeter' || tool === 'draw-half-wall',
+        })
+      );
+    } else {
+      setCursorWorld(null);
+      setSnapPreview(null);
+    }
 
     const d = dragRef.current;
     if (!d) return;
@@ -298,22 +475,58 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
         y: d.startPanY + (e.clientY - d.startClientY),
       });
     } else if (d.kind === 'item') {
-      onUpdateItem(d.itemId, (it) => ({
-        ...it,
-        x: roundM(snapValue(raw.x - d.offsetX, 0.02), 3),
-        y: roundM(snapValue(raw.y - d.offsetY, 0.02), 3),
-      }));
-    } else if (d.kind === 'wallEnd') {
-      const snapped = resolveCursorPoint(raw);
-      onUpdateWall(d.wallId, (w) => ({
-        ...w,
-        [d.endpoint]: snapped,
-      }));
+      onUpdateItem(
+        d.itemId,
+        (it) => ({
+          ...it,
+          x: roundM(snapValue(raw.x - d.offsetX, 0.01), 3),
+          y: roundM(snapValue(raw.y - d.offsetY, 0.01), 3),
+        }),
+        false
+      );
+    } else if (d.kind === 'vertexMove') {
+      const targetPt = resolveCursorPoint(raw, null, { bypassSnap: e.ctrlKey });
+      const effectiveKeep = e.altKey ? false : keepConnected;
+      const patch = moveConnectedVertex(
+        d.snapshot,
+        d.originPt,
+        targetPt,
+        effectiveKeep,
+        d.wallId,
+        d.endpoint
+      );
+      d.didMove = true;
+      onApplyTopology(patch.walls, patch.zones, false);
+    } else if (d.kind === 'wallMove') {
+      const delta = {
+        x: snapValue(raw.x - d.startWorld.x, 0.005),
+        y: snapValue(raw.y - d.startWorld.y, 0.005),
+      };
+      const effectiveKeep = e.altKey ? false : keepConnected;
+      const patch = moveWallWithConnections(d.snapshot, d.wallId, delta, effectiveKeep);
+      d.didMove = true;
+      onApplyTopology(patch.walls, patch.zones, false);
+    } else if (d.kind === 'satelliteMove') {
+      const dx = raw.x - d.startWorld.x;
+      const dy = raw.y - d.startWorld.y;
+      onUpdateSatellite(
+        {
+          offsetX: roundM(d.initOffsetX + dx, 3),
+          offsetY: roundM(d.initOffsetY + dy, 3),
+        },
+        false
+      );
     }
   };
 
   const handleSvgPointerUp = () => {
+    const d = dragRef.current;
+    if (d && (d.kind === 'vertexMove' || d.kind === 'wallMove') && d.didMove) {
+      // Grava 1 única entrada no histórico de Undo para o movimento inteiro
+      onApplyTopology(project.walls, project.zones, true, d.snapshot);
+    }
     dragRef.current = null;
+    setIsPanning(false);
   };
 
   const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
@@ -354,9 +567,36 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     onSelectTool('select');
   };
 
+  const handleAlignAxis = (targetAxis: 'vertical' | 'horizontal') => {
+    if (!alignA || !alignB) return;
+    const angleRad = Math.atan2(alignB.y - alignA.y, alignB.x - alignA.x);
+    const angleDeg = (angleRad * 180) / Math.PI;
+    const targetDeg =
+      targetAxis === 'vertical'
+        ? angleDeg >= 0
+          ? 90
+          : -90
+        : Math.abs(angleDeg) <= 90
+          ? 0
+          : 180;
+    let delta = targetDeg - angleDeg;
+    while (delta > 90) delta -= 180;
+    while (delta < -90) delta += 180;
+    onAlignSatelliteByAngle(delta);
+    cancelToolToSelect();
+  };
+
   const isEmpty = project.walls.length === 0 && project.zones.length === 0 && project.items.length === 0;
   const satUrl = project.satellite.mediaId ? mediaMap[project.satellite.mediaId] : null;
-  const measuredDist = measureA && measureB ? dist2D(measureA, measureB) : measureA && cursorWorld ? dist2D(measureA, cursorWorld) : null;
+  const lastChainPt = chainPoints.length > 0 ? chainPoints[chainPoints.length - 1] : null;
+  const measuredDist =
+    measureA && measureB ? dist2D(measureA, measureB) : measureA && cursorWorld ? dist2D(measureA, cursorWorld) : null;
+
+  const selectedWall =
+    selection?.type === 'wall' ? project.walls.find((w) => w.id === selection.id) ?? null : null;
+
+  const svgCursorClass =
+    isPanning ? 'cursor-grabbing' : tool === 'select' ? 'cursor-default' : 'cursor-crosshair';
 
   return (
     <div ref={containerRef} className="relative h-full w-full overflow-hidden bg-slate-100 select-none">
@@ -380,9 +620,14 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
               <button
                 key={t.id}
                 type="button"
+                aria-pressed={active}
                 onClick={() => {
-                  onSelectTool(t.id);
-                  setWallDraftStart(null);
+                  // Clicar na ferramenta já ativa volta para Selecionar (toggle)
+                  if (active && t.id !== 'select') {
+                    cancelToolToSelect();
+                  } else {
+                    onSelectTool(t.id);
+                  }
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium transition ${
                   active ? 'bg-sky-700 text-white shadow-xs' : 'text-slate-700 hover:bg-slate-100'
@@ -393,6 +638,32 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
               </button>
             );
           })}
+
+          <div className="mx-1 h-5 w-px bg-slate-200" />
+
+          <button
+            type="button"
+            onClick={onToggleKeepConnected}
+            title="Quando ligado, mover uma parede ou quina arrasta junto as pontas conectadas"
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-2 text-xs font-medium transition ${
+              keepConnected ? 'bg-teal-50 text-teal-800 border border-teal-200' : 'text-slate-500 hover:bg-slate-100'
+            }`}
+          >
+            <Link2 className="h-3.5 w-3.5" />
+            <span className="hidden lg:inline">Quinas Unidas</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setOrthoLock((v) => !v)}
+            title="Travar desenho em ângulos retos (0° / 90°)"
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-2 text-xs font-medium transition ${
+              orthoLock ? 'bg-amber-50 text-amber-800 border border-amber-200' : 'text-slate-500 hover:bg-slate-100'
+            }`}
+          >
+            <Crosshair className="h-3.5 w-3.5" />
+            <span className="hidden lg:inline">Trava 90°</span>
+          </button>
 
           <div className="mx-1 h-5 w-px bg-slate-200" />
 
@@ -451,7 +722,9 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
           <button
             type="button"
             onClick={() => onSelect({ type: 'satellite' })}
-            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100"
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-xs font-medium ${
+              selection?.type === 'satellite' ? 'bg-sky-100 text-sky-900' : 'text-slate-700 hover:bg-slate-100'
+            }`}
             title="Imagem de Satélite"
           >
             <Satellite className="h-3.5 w-3.5" />
@@ -496,25 +769,41 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
         </div>
       </div>
 
-      {/* Banner de ferramenta ativa (Desenhar parede / Trena / Calibrar Satélite) */}
+      {/* Barra inferior flutuante de qualquer ferramenta ativa (SEMPRE visível com botão Cancelar!) */}
       {(tool === 'draw-wall' || tool === 'draw-perimeter' || tool === 'draw-half-wall') && (
-        <div className="no-print absolute bottom-20 left-1/2 z-20 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-sky-200 bg-white/95 px-4 py-2 text-xs shadow-lg md:bottom-4">
-          <span className="font-medium text-slate-700">
-            {wallDraftStart
-              ? `Clique no próximo ponto (comprimento: ${
-                  cursorWorld ? dist2D(wallDraftStart, cursorWorld).toFixed(2) : '0.00'
-                } m)`
-              : 'Clique no ponto inicial da parede/muro'}
+        <div className="no-print absolute bottom-20 left-1/2 z-20 flex flex-wrap -translate-x-1/2 items-center gap-2 rounded-xl border border-sky-200 bg-white/95 px-3 py-2 text-xs shadow-lg md:bottom-4">
+          <span className="font-medium text-slate-700 tabular-nums">
+            {lastChainPt
+              ? `Trecho: ${cursorWorld ? dist2D(lastChainPt, cursorWorld).toFixed(2) : '0.00'} m ${
+                  snapPreview?.isCloseLoop ? '• Clique para FECHAR polígono!' : '(Ctrl = sem imã)'
+                }`
+              : `Modo ${tool === 'draw-perimeter' ? 'Muro' : 'Parede'}: clique no ponto inicial`}
           </span>
-          {wallDraftStart && (
+          {chainPoints.length >= 3 && (
             <button
               type="button"
-              onClick={() => setWallDraftStart(null)}
-              className="rounded bg-slate-800 px-2.5 py-1 font-semibold text-white"
+              onClick={handleClosePolygonNow}
+              className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 font-semibold text-white hover:bg-emerald-800"
             >
-              Encerrar Traço
+              <Check className="h-3.5 w-3.5" /> Fechar Polígono
             </button>
           )}
+          {chainPoints.length >= 2 && (
+            <button
+              type="button"
+              onClick={cancelToolToSelect}
+              className="rounded-lg bg-slate-800 px-2.5 py-1.5 font-semibold text-white hover:bg-slate-900"
+            >
+              Concluir
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={cancelToolToSelect}
+            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 font-semibold text-red-700 hover:bg-red-100"
+          >
+            <X className="h-3.5 w-3.5" /> Cancelar (Esc / Botão Dir.)
+          </button>
         </div>
       )}
 
@@ -532,7 +821,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                 type="text"
                 value={measureLabel}
                 onChange={(e) => setMeasureLabel(e.target.value)}
-                className="w-44 rounded border border-slate-300 px-2 py-1 text-xs"
+                className="w-40 rounded border border-slate-300 px-2 py-1 text-xs"
                 placeholder="Nome do vão..."
               />
               <button
@@ -545,15 +834,21 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     to: measureB,
                     environment: 'internal',
                   });
-                  setMeasureA(null);
-                  setMeasureB(null);
+                  cancelToolToSelect();
                 }}
-                className="inline-flex items-center gap-1 rounded bg-amber-600 px-2.5 py-1 font-semibold text-white hover:bg-amber-700"
+                className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 font-semibold text-white hover:bg-amber-700"
               >
                 <Check className="h-3.5 w-3.5" /> Salvar Medição
               </button>
             </>
           )}
+          <button
+            type="button"
+            onClick={cancelToolToSelect}
+            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 font-semibold text-red-700 hover:bg-red-100"
+          >
+            <X className="h-3.5 w-3.5" /> Cancelar
+          </button>
         </div>
       )}
 
@@ -563,7 +858,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
           {!calA || !calB ? (
             <span className="font-medium text-slate-800">
               {!calA
-                ? 'Clique no 1º ponto de referência na imagem de satélite (ex: canto do muro)'
+                ? 'Clique no 1º ponto de referência na imagem de satélite (ex: quina do muro)'
                 : 'Clique no 2º ponto de referência na imagem de satélite'}
             </span>
           ) : (
@@ -583,16 +878,72 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                   if (span > 0.05) {
                     onCalibrateSatellite(span, calRealM);
                   }
-                  setCalA(null);
-                  setCalB(null);
-                  onSelectTool('select');
+                  cancelToolToSelect();
                 }}
-                className="rounded bg-sky-700 px-3 py-1 font-semibold text-white"
+                className="rounded-lg bg-sky-700 px-3 py-1.5 font-semibold text-white"
               >
                 Aplicar Escala
               </button>
             </>
           )}
+          <button
+            type="button"
+            onClick={cancelToolToSelect}
+            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 font-semibold text-red-700 hover:bg-red-100"
+          >
+            <X className="h-3.5 w-3.5" /> Cancelar
+          </button>
+        </div>
+      )}
+
+      {tool === 'align-satellite' && (
+        <div className="no-print absolute bottom-20 left-1/2 z-20 flex flex-wrap -translate-x-1/2 items-center gap-2 rounded-xl border border-sky-300 bg-white/95 px-3 py-2 text-xs shadow-lg md:bottom-4">
+          <Satellite className="h-4 w-4 text-sky-700" />
+          {!alignA || !alignB ? (
+            <span className="font-medium text-slate-800">
+              {!alignA
+                ? 'Endireitar Satélite: clique na 1ª ponta de um muro reto na imagem'
+                : 'Agora clique na 2ª ponta do mesmo muro na imagem'}
+            </span>
+          ) : (
+            <>
+              <span className="font-medium text-slate-700">Alinhar esta linha como:</span>
+              <button
+                type="button"
+                onClick={() => handleAlignAxis('vertical')}
+                className="rounded-lg bg-sky-700 px-3 py-1.5 font-semibold text-white hover:bg-sky-800"
+              >
+                Vertical (↑↓)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleAlignAxis('horizontal')}
+                className="rounded-lg bg-emerald-700 px-3 py-1.5 font-semibold text-white hover:bg-emerald-800"
+              >
+                Horizontal (←→)
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={cancelToolToSelect}
+            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 font-semibold text-red-700 hover:bg-red-100"
+          >
+            <X className="h-3.5 w-3.5" /> Cancelar
+          </button>
+        </div>
+      )}
+
+      {tool === 'add-pin' && (
+        <div className="no-print absolute bottom-20 left-1/2 z-20 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-sky-200 bg-white/95 px-3 py-2 text-xs shadow-lg md:bottom-4">
+          <span className="font-medium text-slate-700">Clique na planta para posicionar o Pin de Foto</span>
+          <button
+            type="button"
+            onClick={cancelToolToSelect}
+            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 font-semibold text-red-700 hover:bg-red-100"
+          >
+            <X className="h-3.5 w-3.5" /> Cancelar
+          </button>
         </div>
       )}
 
@@ -605,7 +956,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
               <h2 className="text-base font-bold text-slate-900">Planta Livre Pronta para Suas Medidas</h2>
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-              O espaço começou limpo para você montar sua casa com precisão real (paredes/muros de 15 cm, medida interna × externa, batentes e folgas). Comece por uma das opções abaixo:
+              O espaço começou limpo para você montar seu terreno (retangular ou topográfico com azimutes) e os cômodos com desconto real de espessura e batentes.
             </p>
             <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
               <button
@@ -622,7 +973,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                 className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2.5 text-xs font-semibold text-white hover:bg-emerald-800"
               >
                 <Compass className="h-4 w-4" />
-                Criar Terreno (~550 m²)
+                Criar Terreno / Topografia
               </button>
               <button
                 type="button"
@@ -647,7 +998,18 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
 
       {/* Canvas SVG Principal */}
       <svg
-        className="h-full w-full touch-none cursor-crosshair"
+        className={`h-full w-full touch-none ${svgCursorClass}`}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          if (tool !== 'select') {
+            cancelToolToSelect();
+          }
+        }}
+        onDoubleClick={() => {
+          if (tool === 'draw-wall' || tool === 'draw-perimeter' || tool === 'draw-half-wall') {
+            cancelToolToSelect();
+          }
+        }}
         onPointerDown={handleSvgPointerDown}
         onPointerMove={handleSvgPointerMove}
         onPointerUp={handleSvgPointerUp}
@@ -673,7 +1035,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
         {layers.grid && <rect width="100%" height="100%" fill="url(#grid-1m)" />}
 
         <g transform={`translate(${pan.x}, ${pan.y}) scale(${pxPerM})`}>
-          {/* Imagem de Satélite */}
+          {/* Imagem de Satélite (arrastável no modo select quando destravada) */}
           {layers.satellite && satUrl && (
             <g
               opacity={project.satellite.opacity}
@@ -682,6 +1044,19 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
               }) rotate(${project.satellite.rotationDeg}) translate(${-project.satellite.widthM / 2}, ${
                 -project.satellite.heightM / 2
               })`}
+              className={tool === 'select' && !project.satellite.locked ? 'cursor-move' : ''}
+              onPointerDown={(e) => {
+                if (tool !== 'select' || e.button !== 0 || project.satellite.locked) return;
+                e.stopPropagation();
+                onSelect({ type: 'satellite' });
+                const raw = clientToWorld(e.clientX, e.clientY);
+                dragRef.current = {
+                  kind: 'satelliteMove',
+                  startWorld: raw,
+                  initOffsetX: project.satellite.offsetX,
+                  initOffsetY: project.satellite.offsetY,
+                };
+              }}
             >
               <image
                 href={satUrl}
@@ -703,7 +1078,6 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
               const c = polygonCentroid(z.points);
               const area = polygonArea(z.points);
 
-              // Dimensões internas aproximadas (bounding box)
               let minX = Infinity;
               let minY = Infinity;
               let maxX = -Infinity;
@@ -721,16 +1095,16 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                 <g
                   key={z.id}
                   onPointerDown={(e) => {
-                    if (tool !== 'select') return;
+                    if (tool !== 'select' || e.button !== 0) return;
                     e.stopPropagation();
                     onSelect({ type: 'zone', id: z.id });
                   }}
-                  className="cursor-pointer"
+                  className={tool === 'select' ? 'cursor-pointer' : ''}
                 >
                   <polygon
                     points={ptsStr}
                     fill={z.floorColor}
-                    fillOpacity={z.category === 'yard' ? 0.35 : 0.78}
+                    fillOpacity={z.category === 'yard' ? 0.3 : 0.78}
                     stroke={isSelected ? '#0284C7' : '#94A3B8'}
                     strokeWidth={(isSelected ? 2.5 : 0.8) / pxPerM}
                   />
@@ -761,7 +1135,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
               );
             })}
 
-          {/* Paredes & Muros com espessura real */}
+          {/* Paredes & Muros (corpo arrastável no modo select) */}
           {project.walls.map((w) => {
             const poly = getWallPolygon(w);
             const { length, ux, uy, nx, ny } = getWallVector(w);
@@ -776,15 +1150,23 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                   fill={fill}
                   stroke={isSelected ? '#0EA5E9' : '#0F172A'}
                   strokeWidth={(isSelected ? 2.6 : 0.7) / pxPerM}
-                  className="cursor-pointer"
+                  className={tool === 'select' ? 'cursor-grab active:cursor-grabbing' : ''}
                   onPointerDown={(e) => {
-                    if (tool !== 'select') return;
+                    if (tool !== 'select' || e.button !== 0) return;
                     e.stopPropagation();
                     onSelect({ type: 'wall', id: w.id });
+                    const raw = clientToWorld(e.clientX, e.clientY);
+                    dragRef.current = {
+                      kind: 'wallMove',
+                      wallId: w.id,
+                      startWorld: raw,
+                      snapshot: project,
+                      didMove: false,
+                    };
                   }}
                 />
 
-                {/* Aberturas (batente, guarnição e arco da porta) */}
+                {/* Aberturas */}
                 {w.openings.map((op) => {
                   const m = getOpeningMetrics(op);
                   const halfStruct = m.structuralWidth / 2;
@@ -812,8 +1194,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                         stroke="#475569"
                         strokeWidth={0.8 / pxPerM}
                       />
-                      {/* Batentes laterais */}
-                      {op.frameThickness > 0 && (
+                      {op.frameThickness > 0.005 && (
                         <>
                           <line
                             x1={cx - ux * halfLeaf + nx * halfT}
@@ -833,7 +1214,6 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                           />
                         </>
                       )}
-                      {/* Arco de giro */}
                       {swingPoly && (
                         <polygon
                           points={swingPoly.map((p) => `${p.x},${p.y}`).join(' ')}
@@ -847,7 +1227,6 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                   );
                 })}
 
-                {/* Cota Externa / Eixo da parede rotacionada ao longo da parede */}
                 {layers.outerDims && length >= 1.2 && (pxPerM >= 18 || w.kind === 'perimeter') && (() => {
                   const tx = (w.start.x + w.end.x) / 2 - nx * (w.thickness / 2 + 11 / pxPerM);
                   const ty = (w.start.y + w.end.y) / 2 - ny * (w.thickness / 2 + 11 / pxPerM);
@@ -869,28 +1248,6 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                     </text>
                   );
                 })()}
-
-                {/* Alças nas pontas quando selecionada */}
-                {isSelected && tool === 'select' && (
-                  <>
-                    {(['start', 'end'] as const).map((ep) => (
-                      <circle
-                        key={ep}
-                        cx={w[ep].x}
-                        cy={w[ep].y}
-                        r={7 / pxPerM}
-                        fill="#0EA5E9"
-                        stroke="#FFFFFF"
-                        strokeWidth={2 / pxPerM}
-                        className="cursor-move"
-                        onPointerDown={(e) => {
-                          e.stopPropagation();
-                          dragRef.current = { kind: 'wallEnd', wallId: w.id, endpoint: ep };
-                        }}
-                      />
-                    ))}
-                  </>
-                )}
               </g>
             );
           })}
@@ -904,7 +1261,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                 <g
                   key={it.id}
                   onPointerDown={(e) => {
-                    if (tool !== 'select') return;
+                    if (tool !== 'select' || e.button !== 0) return;
                     e.stopPropagation();
                     onSelect({ type: 'item', id: it.id });
                     const raw = clientToWorld(e.clientX, e.clientY);
@@ -915,7 +1272,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                       offsetY: raw.y - it.y,
                     };
                   }}
-                  className="cursor-move"
+                  className={tool === 'select' ? 'cursor-move' : ''}
                 >
                   <polygon
                     points={poly.map((p) => `${p.x},${p.y}`).join(' ')}
@@ -991,14 +1348,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
             const my = (m.from.y + m.to.y) / 2;
             return (
               <g key={m.id} pointerEvents="none">
-                <line
-                  x1={m.from.x}
-                  y1={m.from.y}
-                  x2={m.to.x}
-                  y2={m.to.y}
-                  stroke="#D97706"
-                  strokeWidth={2 / pxPerM}
-                />
+                <line x1={m.from.x} y1={m.from.y} x2={m.to.x} y2={m.to.y} stroke="#D97706" strokeWidth={2 / pxPerM} />
                 <circle cx={m.from.x} cy={m.from.y} r={4 / pxPerM} fill="#D97706" />
                 <circle cx={m.to.x} cy={m.to.y} r={4 / pxPerM} fill="#D97706" />
                 <rect
@@ -1032,6 +1382,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                 <g
                   key={pin.id}
                   onPointerDown={(e) => {
+                    if (e.button !== 0) return;
                     e.stopPropagation();
                     onSelect({ type: 'pin', id: pin.id });
                   }}
@@ -1060,17 +1411,95 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
               );
             })}
 
-          {/* Prévia de Desenho de Parede */}
-          {wallDraftStart && cursorWorld && (
-            <line
-              x1={wallDraftStart.x}
-              y1={wallDraftStart.y}
-              x2={cursorWorld.x}
-              y2={cursorWorld.y}
-              stroke="#0284C7"
-              strokeWidth={0.15}
-              strokeOpacity={0.6}
+          {/* CAMADA DEDICADA ACIMA DE TUDO: Alças da Parede Selecionada (Z-order fix) */}
+          {selectedWall && tool === 'select' && (
+            <g>
+              {/* Alça central para mover a parede inteira */}
+              <circle
+                cx={(selectedWall.start.x + selectedWall.end.x) / 2}
+                cy={(selectedWall.start.y + selectedWall.end.y) / 2}
+                r={7 / pxPerM}
+                fill="#0D9488"
+                stroke="#FFFFFF"
+                strokeWidth={2 / pxPerM}
+                className="cursor-move"
+                onPointerDown={(e) => {
+                  if (e.button !== 0) return;
+                  e.stopPropagation();
+                  const raw = clientToWorld(e.clientX, e.clientY);
+                  dragRef.current = {
+                    kind: 'wallMove',
+                    wallId: selectedWall.id,
+                    startWorld: raw,
+                    snapshot: project,
+                    didMove: false,
+                  };
+                }}
+              />
+              {/* Alças das extremidades (sempre clicáveis acima de paredes vizinhas) */}
+              {(['start', 'end'] as const).map((ep) => (
+                <circle
+                  key={ep}
+                  cx={selectedWall[ep].x}
+                  cy={selectedWall[ep].y}
+                  r={8 / pxPerM}
+                  fill="#0284C7"
+                  stroke="#FFFFFF"
+                  strokeWidth={2.2 / pxPerM}
+                  className="cursor-crosshair"
+                  onPointerDown={(e) => {
+                    if (e.button !== 0) return;
+                    e.stopPropagation();
+                    dragRef.current = {
+                      kind: 'vertexMove',
+                      wallId: selectedWall.id,
+                      endpoint: ep,
+                      originPt: { ...selectedWall[ep] },
+                      snapshot: project,
+                      didMove: false,
+                    };
+                  }}
+                />
+              ))}
+            </g>
+          )}
+
+          {/* Prévia da Cadeia de Desenho + Indicador de Fechamento no Ponto Inicial */}
+          {chainPoints.length >= 3 && (
+            <circle
+              cx={chainPoints[0].x}
+              cy={chainPoints[0].y}
+              r={10 / pxPerM}
+              fill="rgba(16, 185, 129, 0.25)"
+              stroke="#059669"
+              strokeWidth={2.5 / pxPerM}
+              pointerEvents="none"
             />
+          )}
+
+          {lastChainPt && cursorWorld && (
+            <g pointerEvents="none">
+              <line
+                x1={lastChainPt.x}
+                y1={lastChainPt.y}
+                x2={cursorWorld.x}
+                y2={cursorWorld.y}
+                stroke={snapPreview?.isCloseLoop ? '#059669' : '#0284C7'}
+                strokeWidth={0.15}
+                strokeOpacity={0.65}
+              />
+              <text
+                x={(lastChainPt.x + cursorWorld.x) / 2}
+                y={(lastChainPt.y + cursorWorld.y) / 2 - 10 / pxPerM}
+                textAnchor="middle"
+                fontSize={10.5 / pxPerM}
+                fontWeight="700"
+                fill={snapPreview?.isCloseLoop ? '#065F46' : '#0369A1'}
+              >
+                {dist2D(lastChainPt, cursorWorld).toFixed(2)} m
+                {snapPreview?.isCloseLoop ? ' (Fechar)' : ''}
+              </text>
+            </g>
           )}
 
           {/* Prévia da Trena */}
@@ -1082,38 +1511,51 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
               y2={(measureB ?? cursorWorld)!.y}
               stroke="#F59E0B"
               strokeWidth={2.5 / pxPerM}
+              pointerEvents="none"
             />
           )}
 
-          {/* Prévia Calibração Satélite */}
+          {/* Prévia Calibração / Alinhamento Satélite */}
           {calA && (
-            <>
+            <g pointerEvents="none">
               <circle cx={calA.x} cy={calA.y} r={6 / pxPerM} fill="#0EA5E9" />
               {calB && (
                 <>
                   <circle cx={calB.x} cy={calB.y} r={6 / pxPerM} fill="#0EA5E9" />
+                  <line x1={calA.x} y1={calA.y} x2={calB.x} y2={calB.y} stroke="#0EA5E9" strokeWidth={2 / pxPerM} />
+                </>
+              )}
+            </g>
+          )}
+
+          {alignA && (
+            <g pointerEvents="none">
+              <circle cx={alignA.x} cy={alignA.y} r={6 / pxPerM} fill="#059669" />
+              {(alignB || cursorWorld) && (
+                <>
+                  {alignB && <circle cx={alignB.x} cy={alignB.y} r={6 / pxPerM} fill="#059669" />}
                   <line
-                    x1={calA.x}
-                    y1={calA.y}
-                    x2={calB.x}
-                    y2={calB.y}
-                    stroke="#0EA5E9"
+                    x1={alignA.x}
+                    y1={alignA.y}
+                    x2={(alignB ?? cursorWorld)!.x}
+                    y2={(alignB ?? cursorWorld)!.y}
+                    stroke="#059669"
                     strokeWidth={2 / pxPerM}
                   />
                 </>
               )}
-            </>
+            </g>
           )}
 
-          {/* Indicador de Snap */}
+          {/* Indicador de Snap Magnético */}
           {snapPreview && (
             <circle
-              cx={snapPreview.x}
-              cy={snapPreview.y}
-              r={5 / pxPerM}
-              fill="none"
+              cx={snapPreview.pt.x}
+              cy={snapPreview.pt.y}
+              r={(snapPreview.isCloseLoop ? 11 : 6) / pxPerM}
+              fill={snapPreview.isCloseLoop ? 'rgba(16, 185, 129, 0.25)' : 'none'}
               stroke="#10B981"
-              strokeWidth={2 / pxPerM}
+              strokeWidth={2.2 / pxPerM}
               pointerEvents="none"
             />
           )}

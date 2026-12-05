@@ -241,14 +241,17 @@ export const HouseView3D: React.FC<HouseView3DProps> = ({ project, mediaMap }) =
         opacity: project.satellite.opacity,
         roughness: 1,
       });
-      const satMesh = new THREE.Mesh(satGeo, satMat);
-      satMesh.rotation.x = -Math.PI / 2;
-      satMesh.position.set(
+      const satGroup = new THREE.Group();
+      satGroup.position.set(
         project.satellite.offsetX + project.satellite.widthM / 2,
         -0.01,
         project.satellite.offsetY + project.satellite.heightM / 2
       );
-      scene.add(satMesh);
+      satGroup.rotation.y = (-project.satellite.rotationDeg * Math.PI) / 180;
+      const satMesh = new THREE.Mesh(satGeo, satMat);
+      satMesh.rotation.x = -Math.PI / 2;
+      satGroup.add(satMesh);
+      scene.add(satGroup);
       disposables.push(satTex, satGeo, satMat);
     }
 

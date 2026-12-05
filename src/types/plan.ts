@@ -249,6 +249,7 @@ export type Tool2D =
   | 'draw-half-wall'
   | 'measure'
   | 'calibrate-satellite'
+  | 'align-satellite'
   | 'add-pin';
 
 export type ActiveTab = '2d' | '3d' | 'lookup' | 'materials';

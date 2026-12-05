@@ -1,14 +1,24 @@
 import React, { useState } from 'react';
-import { Check, X } from 'lucide-react';
+import { Check, Compass, Plus, Trash2, X } from 'lucide-react';
 import type {
   EnvironmentKind,
   ItemCategory,
   ItemShape,
   LCorner,
   SceneItem,
+  Wall,
+  Zone,
   ZoneCategory,
 } from '../types/plan';
-import { createRectStructure, uid } from '../utils/geometry';
+import {
+  buildPolygonFromAzimuths,
+  createPolygonLotStructure,
+  createRectStructure,
+  offsetPolygonInward,
+  polygonArea,
+  uid,
+  type TopoSegmentInput,
+} from '../utils/geometry';
 
 export type WizardMode = 'lot' | 'room' | 'catalog' | null;
 
@@ -21,7 +31,7 @@ interface WizardsModalProps {
   suggestedOriginX: number;
   suggestedOriginY: number;
   onClose: () => void;
-  onCreateStructure: (res: ReturnType<typeof createRectStructure>, mergeOverlaps: boolean) => void;
+  onCreateStructure: (res: { walls: Wall[]; zone: Zone }, mergeOverlaps: boolean) => void;
   onInsertItem: (item: SceneItem) => void;
 }
 
@@ -211,12 +221,20 @@ export const WizardsModal: React.FC<WizardsModalProps> = ({
   onInsertItem,
 }) => {
   // Lot state
+  const [lotShapeMode, setLotShapeMode] = useState<'rect' | 'topo'>('rect');
   const [lotName, setLotName] = useState('Terreno Principal');
   const [lotWidth, setLotWidth] = useState(15);
   const [lotDepth, setLotDepth] = useState(36.67);
   const [lotMeasuredMode, setLotMeasuredMode] = useState<'external' | 'internal'>('external');
   const [lotThickness, setLotThickness] = useState(defaultPerimeterThickness);
   const [lotHeight, setLotHeight] = useState(defaultPerimeterHeight);
+  const [alignLongestVert, setAlignLongestVert] = useState(true);
+  const [topoSegments, setTopoSegments] = useState<TopoSegmentInput[]>([
+    { label: 'M1 → M2 (Frente)', distanceM: 12.2, azimuth: "116°19'31\"" },
+    { label: 'M2 → M3 (Lat. Dir.)', distanceM: 42.5, azimuth: "201°28'13\"" },
+    { label: 'M3 → M4 (Fundos)', distanceM: 13.46, azimuth: "310°45'35\"" },
+    { label: 'M4 → M1 (Lat. Esq.)', distanceM: 39.09, azimuth: "22°16'26\"" },
+  ]);
 
   // Room state
   const [roomName, setRoomName] = useState('Sala + Cozinha');
@@ -259,16 +277,43 @@ export const WizardsModal: React.FC<WizardsModalProps> = ({
     const intW = Math.max(0.2, extW - 2 * lotThickness);
     const intD = Math.max(0.2, extD - 2 * lotThickness);
 
+    const topoPts = lotShapeMode === 'topo' ? buildPolygonFromAzimuths(topoSegments) : [];
+    const topoExtArea = topoPts.length >= 3 ? polygonArea(topoPts) : 0;
+    const topoIntArea =
+      topoPts.length >= 3 ? polygonArea(offsetPolygonInward(topoPts, lotThickness)) : 0;
+
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 backdrop-blur-xs">
-        <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white shadow-2xl">
+        <div className="flex max-h-[92vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl">
           <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
             <h2 className="text-base font-semibold text-slate-900">Criar Terreno & Muros</h2>
             <button type="button" onClick={onClose} className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100">
               <X className="h-5 w-5" />
             </button>
           </div>
-          <div className="space-y-3 p-4 text-sm">
+          <div className="space-y-3 overflow-y-auto p-4 text-sm">
+            <div className="grid grid-cols-2 gap-2 rounded-lg bg-slate-100 p-1 text-xs font-semibold">
+              <button
+                type="button"
+                onClick={() => setLotShapeMode('rect')}
+                className={`rounded-md py-2 ${
+                  lotShapeMode === 'rect' ? 'bg-white text-sky-900 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                Retangular Simples
+              </button>
+              <button
+                type="button"
+                onClick={() => setLotShapeMode('topo')}
+                className={`inline-flex items-center justify-center gap-1 rounded-md py-2 ${
+                  lotShapeMode === 'topo' ? 'bg-white text-emerald-900 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                <Compass className="h-3.5 w-3.5" />
+                Poligonal / Topografia (Azimutes)
+              </button>
+            </div>
+
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-600">Nome</label>
               <input
@@ -279,57 +324,143 @@ export const WizardsModal: React.FC<WizardsModalProps> = ({
               />
             </div>
 
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">Como você mediu o terreno?</label>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setLotMeasuredMode('external')}
-                  className={`rounded-lg border px-3 py-2 text-xs font-medium ${
-                    lotMeasuredMode === 'external'
-                      ? 'border-sky-600 bg-sky-50 text-sky-900'
-                      : 'border-slate-200 text-slate-600'
-                  }`}
-                >
-                  Por Fora / Satélite (desconta muro para dentro)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLotMeasuredMode('internal')}
-                  className={`rounded-lg border px-3 py-2 text-xs font-medium ${
-                    lotMeasuredMode === 'internal'
-                      ? 'border-sky-600 bg-sky-50 text-sky-900'
-                      : 'border-slate-200 text-slate-600'
-                  }`}
-                >
-                  Por Dentro (trena entre faces internas)
-                </button>
+            {lotShapeMode === 'rect' ? (
+              <>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600">Como você mediu o terreno?</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLotMeasuredMode('external')}
+                      className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                        lotMeasuredMode === 'external'
+                          ? 'border-sky-600 bg-sky-50 text-sky-900'
+                          : 'border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      Por Fora / Satélite (desconta muro para dentro)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLotMeasuredMode('internal')}
+                      className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                        lotMeasuredMode === 'internal'
+                          ? 'border-sky-600 bg-sky-50 text-sky-900'
+                          : 'border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      Por Dentro (trena entre faces internas)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-600">Largura / Frente (m)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="1"
+                      value={lotWidth}
+                      onChange={(e) => setLotWidth(Number(e.target.value) || 1)}
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-600">Comprimento / Fundo (m)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="1"
+                      value={lotDepth}
+                      onChange={(e) => setLotDepth(Number(e.target.value) || 1)}
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums"
+                    />
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-800">
+                    Lados do Lote (Distância + Azimute da planta/escritura)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTopoSegments((prev) => [
+                        ...prev,
+                        { label: `Lado ${prev.length + 1}`, distanceM: 10, azimuth: '90°00\'00"' },
+                      ])
+                    }
+                    className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    <Plus className="h-3 w-3" /> Lado
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  {topoSegments.map((seg, idx) => (
+                    <div key={idx} className="grid grid-cols-12 items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={seg.label}
+                        onChange={(e) =>
+                          setTopoSegments((prev) =>
+                            prev.map((s, i) => (i === idx ? { ...s, label: e.target.value } : s))
+                          )
+                        }
+                        className="col-span-5 rounded border border-slate-300 bg-white px-2 py-1.5"
+                      />
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={seg.distanceM}
+                        onChange={(e) =>
+                          setTopoSegments((prev) =>
+                            prev.map((s, i) =>
+                              i === idx ? { ...s, distanceM: Math.max(0.5, Number(e.target.value) || 1) } : s
+                            )
+                          )
+                        }
+                        className="col-span-3 rounded border border-slate-300 bg-white px-2 py-1.5 tabular-nums"
+                        placeholder="m"
+                      />
+                      <input
+                        type="text"
+                        value={seg.azimuth}
+                        onChange={(e) =>
+                          setTopoSegments((prev) =>
+                            prev.map((s, i) => (i === idx ? { ...s, azimuth: e.target.value } : s))
+                          )
+                        }
+                        className="col-span-3 rounded border border-slate-300 bg-white px-2 py-1.5 tabular-nums"
+                        placeholder={`116°19'31"`}
+                      />
+                      <button
+                        type="button"
+                        disabled={topoSegments.length <= 3}
+                        onClick={() => setTopoSegments((prev) => prev.filter((_, i) => i !== idx))}
+                        className="col-span-1 flex justify-center text-slate-400 hover:text-red-600 disabled:opacity-30"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                <label className="flex items-center gap-2 pt-1 text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={alignLongestVert}
+                    onChange={(e) => setAlignLongestVert(e.target.checked)}
+                  />
+                  <span>Endireitar a lateral maior na vertical para facilitar desenhar a casa</span>
+                </label>
               </div>
-            </div>
+            )}
 
             <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600">Largura / Frente (m)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="1"
-                  value={lotWidth}
-                  onChange={(e) => setLotWidth(Number(e.target.value) || 1)}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600">Comprimento / Fundo (m)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="1"
-                  value={lotDepth}
-                  onChange={(e) => setLotDepth(Number(e.target.value) || 1)}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums"
-                />
-              </div>
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-600">Espessura do Muro (cm)</label>
                 <input
@@ -355,15 +486,28 @@ export const WizardsModal: React.FC<WizardsModalProps> = ({
               </div>
             </div>
 
-            <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
-              <div className="font-semibold">Prévia Construtiva Exata:</div>
-              <div className="mt-1 tabular-nums">
-                • Divisa Externa (Satélite): <strong>{extW.toFixed(2)} m × {extD.toFixed(2)} m</strong> = {(extW * extD).toFixed(2)} m²
+            {lotShapeMode === 'rect' ? (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
+                <div className="font-semibold">Prévia Construtiva Exata:</div>
+                <div className="mt-1 tabular-nums">
+                  • Divisa Externa (Satélite): <strong>{extW.toFixed(2)} m × {extD.toFixed(2)} m</strong> = {(extW * extD).toFixed(2)} m²
+                </div>
+                <div className="tabular-nums">
+                  • Área Útil Interna (descontando muro de {Math.round(lotThickness * 100)} cm): <strong>{intW.toFixed(2)} m × {intD.toFixed(2)} m</strong> = {(intW * intD).toFixed(2)} m²
+                </div>
               </div>
-              <div className="tabular-nums">
-                • Área Útil Interna (descontando muro de {Math.round(lotThickness * 100)} cm): <strong>{intW.toFixed(2)} m × {intD.toFixed(2)} m</strong> = {(intW * intD).toFixed(2)} m²
+            ) : (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 tabular-nums">
+                <div className="font-semibold">Prévia Poligonal Topográfica:</div>
+                <div className="mt-1">
+                  • Área Externa (Divisa): <strong>{topoExtArea.toFixed(2)} m²</strong>
+                </div>
+                <div>
+                  • Área Útil Interna (descontando muro de {Math.round(lotThickness * 100)} cm para dentro):{' '}
+                  <strong>{topoIntArea.toFixed(2)} m²</strong>
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
           <div className="flex justify-end gap-2 border-t border-slate-200 bg-slate-50 px-4 py-3">
@@ -373,24 +517,38 @@ export const WizardsModal: React.FC<WizardsModalProps> = ({
             <button
               type="button"
               onClick={() => {
-                const res = createRectStructure({
-                  name: lotName.trim() || 'Terreno',
-                  width: lotWidth,
-                  depth: lotDepth,
-                  measuredMode: lotMeasuredMode,
-                  wallThickness: lotThickness,
-                  wallHeight: lotHeight,
-                  wallKind: 'perimeter',
-                  originX: 0,
-                  originY: 0,
-                  environment: 'external',
-                  category: 'yard',
-                  floorColor: '#86EFAC',
-                  hasCeiling: false,
-                  ceilingHeight: defaultWallHeight,
-                  baseboardExcluded: true,
-                });
-                onCreateStructure(res, false);
+                if (lotShapeMode === 'rect') {
+                  const res = createRectStructure({
+                    name: lotName.trim() || 'Terreno',
+                    width: lotWidth,
+                    depth: lotDepth,
+                    measuredMode: lotMeasuredMode,
+                    wallThickness: lotThickness,
+                    wallHeight: lotHeight,
+                    wallKind: 'perimeter',
+                    originX: 0,
+                    originY: 0,
+                    environment: 'external',
+                    category: 'yard',
+                    floorColor: '#86EFAC',
+                    hasCeiling: false,
+                    ceilingHeight: defaultWallHeight,
+                    baseboardExcluded: true,
+                  });
+                  onCreateStructure(res, false);
+                } else {
+                  const pts = buildPolygonFromAzimuths(topoSegments);
+                  const res = createPolygonLotStructure({
+                    name: lotName.trim() || 'Terreno Topográfico',
+                    externalPoints: pts,
+                    wallThickness: lotThickness,
+                    wallHeight: lotHeight,
+                    alignLongestEdgeVertical: alignLongestVert,
+                    originX: 2,
+                    originY: 2,
+                  });
+                  onCreateStructure(res, false);
+                }
                 onClose();
               }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-4 py-2 text-sm font-medium text-white hover:bg-sky-800"
