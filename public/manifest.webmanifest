@@ -1,0 +1,9 @@
+{
+  "name": "CasaPlanta 3D — Medidas e Reforma",
+  "short_name": "CasaPlanta 3D",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#0F4C81",
+  "description": "Planta baixa 2D/3D, medidas internas/externas e calculadora de reforma"
+}
