@@ -147,6 +147,7 @@ export interface SavedMeasurement {
   from: Point2D;
   to: Point2D;
   environment: EnvironmentKind;
+  hidden?: boolean;
   notes?: string;
 }
 

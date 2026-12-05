@@ -204,6 +204,13 @@ export default function App() {
           e.preventDefault();
           commitProject((p) => ({ ...p, photoPins: p.photoPins.filter((pn) => pn.id !== selection.id) }));
           setSelection(null);
+        } else if (selection.type === 'measurement') {
+          e.preventDefault();
+          commitProject((p) => ({
+            ...p,
+            measurements: p.measurements.filter((m) => m.id !== selection.id),
+          }));
+          setSelection(null);
         }
         return;
       }
@@ -416,6 +423,20 @@ export default function App() {
       }
       onDeleteItem={(itemId) => {
         commitProject((p) => ({ ...p, items: p.items.filter((it) => it.id !== itemId) }));
+        setSelection(null);
+        if (isMobile) setMobileInspectorOpen(false);
+      }}
+      onUpdateMeasurement={(id, updater) =>
+        commitProject((p) => ({
+          ...p,
+          measurements: p.measurements.map((m) => (m.id === id ? updater(m) : m)),
+        }))
+      }
+      onDeleteMeasurement={(id) => {
+        commitProject((p) => ({
+          ...p,
+          measurements: p.measurements.filter((m) => m.id !== id),
+        }));
         setSelection(null);
         if (isMobile) setMobileInspectorOpen(false);
       }}
@@ -686,6 +707,12 @@ export default function App() {
                 setSelection({ type: 'item', id: item.id });
                 setActiveTab('2d');
               }}
+              onUpdateMeasurement={(id, updater) =>
+                commitProject((p) => ({
+                  ...p,
+                  measurements: p.measurements.map((m) => (m.id === id ? updater(m) : m)),
+                }))
+              }
               onDeleteMeasurement={(id) =>
                 commitProject((p) => ({
                   ...p,

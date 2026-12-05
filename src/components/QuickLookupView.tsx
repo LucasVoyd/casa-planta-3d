@@ -4,13 +4,15 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Eye,
+  EyeOff,
   Plus,
   Ruler,
   Search,
   Sofa,
   Trash2,
 } from 'lucide-react';
-import type { ProjectData, SceneItem } from '../types/plan';
+import type { ProjectData, SavedMeasurement, SceneItem } from '../types/plan';
 import {
   computeBuildingAudit,
   dist2D,
@@ -24,6 +26,7 @@ interface QuickLookupViewProps {
   project: ProjectData;
   mediaMap: Record<string, string>;
   onInsertItem: (item: SceneItem) => void;
+  onUpdateMeasurement: (id: string, updater: (m: SavedMeasurement) => SavedMeasurement) => void;
   onDeleteMeasurement: (id: string) => void;
   onSelectTargetAndSwitch2D: (target: { type: 'zone' | 'item' | 'measurement'; id: string }) => void;
 }
@@ -32,6 +35,7 @@ export const QuickLookupView: React.FC<QuickLookupViewProps> = ({
   project,
   mediaMap,
   onInsertItem,
+  onUpdateMeasurement,
   onDeleteMeasurement,
   onSelectTargetAndSwitch2D,
 }) => {
@@ -323,10 +327,22 @@ export const QuickLookupView: React.FC<QuickLookupViewProps> = ({
                       {m.environment === 'internal' ? 'Interno' : 'Externo'} {m.notes ? `• ${m.notes}` : ''}
                     </div>
                   </button>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
                     <span className="rounded-md bg-amber-100 px-2.5 py-1 text-sm font-bold text-amber-900 tabular-nums">
                       {d.toFixed(2)} m
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateMeasurement(m.id, (prev) => ({ ...prev, hidden: !prev.hidden }))}
+                      className={`rounded p-1.5 ${
+                        m.hidden
+                          ? 'bg-slate-200 text-slate-600 hover:bg-slate-300'
+                          : 'text-amber-700 hover:bg-amber-100'
+                      }`}
+                      title={m.hidden ? 'Mostrar na Planta 2D' : 'Ocultar na Planta 2D'}
+                    >
+                      {m.hidden ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
                     <button
                       type="button"
                       onClick={() => onDeleteMeasurement(m.id)}

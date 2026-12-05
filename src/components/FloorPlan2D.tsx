@@ -5,6 +5,7 @@ import {
   Compass,
   Crosshair,
   Eye,
+  EyeOff,
   Grid,
   Home,
   Layers,
@@ -109,6 +110,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
     innerDims: true,
     outerDims: true,
     items: true,
+    measurements: true,
     pins: true,
     grid: true,
   });
@@ -730,6 +732,27 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
             <Satellite className="h-3.5 w-3.5" />
             <span className="hidden md:inline">Satélite</span>
           </button>
+          {project.measurements.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setLayers((prev) => ({ ...prev, measurements: !prev.measurements }))}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-xs font-medium ${
+                layers.measurements
+                  ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                  : 'text-slate-500 hover:bg-slate-100'
+              }`}
+              title={
+                layers.measurements
+                  ? 'Ocultar marcações laranjas da trena na planta'
+                  : 'Mostrar marcações laranjas da trena na planta'
+              }
+            >
+              {layers.measurements ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+              <span className="hidden sm:inline">
+                Trena ({project.measurements.filter((m) => !m.hidden).length})
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowLayerMenu((v) => !v)}
@@ -740,7 +763,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
           </button>
 
           {showLayerMenu && (
-            <div className="absolute right-0 top-12 z-30 w-56 space-y-1.5 rounded-xl border border-slate-200 bg-white p-3 text-xs shadow-xl">
+            <div className="absolute right-0 top-12 z-30 w-60 space-y-1.5 rounded-xl border border-slate-200 bg-white p-3 text-xs shadow-xl">
               <div className="font-bold text-slate-800 flex items-center gap-1.5">
                 <Eye className="h-3.5 w-3.5" /> Camadas Visíveis
               </div>
@@ -752,6 +775,7 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
                   ['innerDims', 'Cotas Internas'],
                   ['outerDims', 'Cotas Externas (c/ muro)'],
                   ['items', 'Móveis e Paisagismo'],
+                  ['measurements', 'Medições da Trena (Laranja)'],
                   ['pins', 'Pins de Fotos'],
                 ] as const
               ).map(([key, label]) => (
@@ -1342,37 +1366,68 @@ export const FloorPlan2D: React.FC<FloorPlan2DProps> = ({
           )}
 
           {/* Medições Salvas */}
-          {project.measurements.map((m) => {
-            const d = dist2D(m.from, m.to);
-            const mx = (m.from.x + m.to.x) / 2;
-            const my = (m.from.y + m.to.y) / 2;
-            return (
-              <g key={m.id} pointerEvents="none">
-                <line x1={m.from.x} y1={m.from.y} x2={m.to.x} y2={m.to.y} stroke="#D97706" strokeWidth={2 / pxPerM} />
-                <circle cx={m.from.x} cy={m.from.y} r={4 / pxPerM} fill="#D97706" />
-                <circle cx={m.to.x} cy={m.to.y} r={4 / pxPerM} fill="#D97706" />
-                <rect
-                  x={mx - 36 / pxPerM}
-                  y={my - 10 / pxPerM}
-                  width={72 / pxPerM}
-                  height={20 / pxPerM}
-                  rx={4 / pxPerM}
-                  fill="#B45309"
-                />
-                <text
-                  x={mx}
-                  y={my}
-                  textAnchor="middle"
-                  dominantBaseline="central"
-                  fontSize={10 / pxPerM}
-                  fontWeight="700"
-                  fill="#FFFFFF"
+          {layers.measurements &&
+            project.measurements.map((m) => {
+              if (m.hidden) return null;
+              const d = dist2D(m.from, m.to);
+              const mx = (m.from.x + m.to.x) / 2;
+              const my = (m.from.y + m.to.y) / 2;
+              const isSelected = selection?.type === 'measurement' && selection.id === m.id;
+              return (
+                <g
+                  key={m.id}
+                  pointerEvents={tool === 'select' ? 'auto' : 'none'}
+                  className={tool === 'select' ? 'cursor-pointer' : ''}
+                  onPointerDown={(e) => {
+                    if (tool !== 'select' || e.button !== 0) return;
+                    e.stopPropagation();
+                    onSelect({ type: 'measurement', id: m.id });
+                  }}
                 >
-                  {d.toFixed(2)} m
-                </text>
-              </g>
-            );
-          })}
+                  {/* Hit-area transparente facilita clicar na linha */}
+                  <line
+                    x1={m.from.x}
+                    y1={m.from.y}
+                    x2={m.to.x}
+                    y2={m.to.y}
+                    stroke="transparent"
+                    strokeWidth={14 / pxPerM}
+                  />
+                  <line
+                    x1={m.from.x}
+                    y1={m.from.y}
+                    x2={m.to.x}
+                    y2={m.to.y}
+                    stroke={isSelected ? '#0284C7' : '#D97706'}
+                    strokeWidth={(isSelected ? 3 : 2) / pxPerM}
+                  />
+                  <circle cx={m.from.x} cy={m.from.y} r={4 / pxPerM} fill={isSelected ? '#0284C7' : '#D97706'} />
+                  <circle cx={m.to.x} cy={m.to.y} r={4 / pxPerM} fill={isSelected ? '#0284C7' : '#D97706'} />
+                  <rect
+                    x={mx - 36 / pxPerM}
+                    y={my - 10 / pxPerM}
+                    width={72 / pxPerM}
+                    height={20 / pxPerM}
+                    rx={4 / pxPerM}
+                    fill={isSelected ? '#0369A1' : '#B45309'}
+                    stroke={isSelected ? '#FFFFFF' : 'none'}
+                    strokeWidth={1.5 / pxPerM}
+                  />
+                  <text
+                    x={mx}
+                    y={my}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fontSize={10 / pxPerM}
+                    fontWeight="700"
+                    fill="#FFFFFF"
+                    pointerEvents="none"
+                  >
+                    {d.toFixed(2)} m
+                  </text>
+                </g>
+              );
+            })}
 
           {/* Pins de Foto */}
           {layers.pins &&

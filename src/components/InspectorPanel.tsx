@@ -9,11 +9,14 @@ import {
   CheckCircle2,
   Compass,
   DoorOpen,
+  Eye,
+  EyeOff,
   Image as ImageIcon,
   Link2,
   Lock,
   Plus,
   RotateCw,
+  Ruler,
   Trash2,
   Unlock,
   Upload,
@@ -26,6 +29,7 @@ import type {
   Point2D,
   ProjectData,
   SatelliteUnderlay,
+  SavedMeasurement,
   SceneItem,
   SelectionTarget,
   Wall,
@@ -34,6 +38,7 @@ import type {
 } from '../types/plan';
 import {
   computeItemClearances,
+  dist2D,
   getOpeningMetrics,
   getWallVector,
   moveConnectedVertex,
@@ -58,6 +63,8 @@ interface InspectorPanelProps {
   onDeleteZone: (zoneId: string) => void;
   onUpdateItem: (itemId: string, updater: (it: SceneItem) => SceneItem) => void;
   onDeleteItem: (itemId: string) => void;
+  onUpdateMeasurement: (id: string, updater: (m: SavedMeasurement) => SavedMeasurement) => void;
+  onDeleteMeasurement: (id: string) => void;
   onDeletePin: (pinId: string) => void;
   onUpdateSatellite: (patch: Partial<SatelliteUnderlay>, newMediaDataUrl?: string) => void;
   onStartCalibrateSatellite: () => void;
@@ -79,6 +86,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onDeleteZone,
   onUpdateItem,
   onDeleteItem,
+  onUpdateMeasurement,
+  onDeleteMeasurement,
   onDeletePin,
   onUpdateSatellite,
   onStartCalibrateSatellite,
@@ -92,6 +101,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     selection?.type === 'zone' ? project.zones.find((z) => z.id === selection.id) ?? null : null;
   const selectedItem =
     selection?.type === 'item' ? project.items.find((i) => i.id === selection.id) ?? null : null;
+  const selectedMeasurement =
+    selection?.type === 'measurement'
+      ? project.measurements.find((m) => m.id === selection.id) ?? null
+      : null;
   const selectedPin =
     selection?.type === 'pin' ? project.photoPins.find((p) => p.id === selection.id) ?? null : null;
 
@@ -1178,6 +1191,77 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             className="h-7 w-12 cursor-pointer rounded border border-slate-300"
           />
         </label>
+      </div>
+    );
+  }
+
+  if (selectedMeasurement) {
+    const dist = dist2D(selectedMeasurement.from, selectedMeasurement.to);
+    return (
+      <div className="space-y-3 p-3.5 text-xs">
+        <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+          <h3 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+            <Ruler className="h-4 w-4 text-amber-600" />
+            Medição da Trena
+          </h3>
+          <button
+            type="button"
+            onClick={() => onDeleteMeasurement(selectedMeasurement.id)}
+            className="inline-flex items-center gap-1 rounded px-2 py-1 text-red-600 hover:bg-red-50"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Excluir
+          </button>
+        </div>
+
+        <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 tabular-nums">
+          <div className="text-[11px] font-medium text-amber-800">Distância Medida</div>
+          <div className="text-xl font-bold text-amber-950">
+            {dist.toFixed(2)} m <span className="text-xs font-semibold">({Math.round(dist * 100)} cm)</span>
+          </div>
+        </div>
+
+        <label className="block">
+          <span className="text-slate-500">Nome / Descrição do Vão</span>
+          <input
+            type="text"
+            value={selectedMeasurement.label}
+            onChange={(e) =>
+              onUpdateMeasurement(selectedMeasurement.id, (m) => ({ ...m, label: e.target.value }))
+            }
+            className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+          />
+        </label>
+
+        <label className="block">
+          <span className="text-slate-500">Observação</span>
+          <input
+            type="text"
+            value={selectedMeasurement.notes ?? ''}
+            placeholder="Ex: espaço livre entre bancada e porta"
+            onChange={(e) =>
+              onUpdateMeasurement(selectedMeasurement.id, (m) => ({ ...m, notes: e.target.value }))
+            }
+            className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+          />
+        </label>
+
+        <button
+          type="button"
+          onClick={() =>
+            onUpdateMeasurement(selectedMeasurement.id, (m) => ({ ...m, hidden: !m.hidden }))
+          }
+          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 font-semibold text-slate-700 hover:bg-slate-100"
+        >
+          {selectedMeasurement.hidden ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+          {selectedMeasurement.hidden
+            ? 'Mostrar esta medição na planta 2D'
+            : 'Ocultar apenas esta medição na planta'}
+        </button>
+
+        <p className="text-[11px] text-slate-500">
+          Ocultar mantém a medida salva na aba <strong>Consulta Rápida</strong> sem poluir a planta 2D.
+        </p>
       </div>
     );
   }
